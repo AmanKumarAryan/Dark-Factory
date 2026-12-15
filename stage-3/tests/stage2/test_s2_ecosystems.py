@@ -27,14 +27,15 @@ def put(fleet, post, ecosystem, package, *versions, day=0):
 
 def test_release_record_carries_its_ecosystem(fleet, post):
     got = expect(post(fleet.feed, "/releases", release("heron", "libz", "2.0", 4)), 201).json()
-    assert got == {"release": {"ecosystem": "heron", "package": "libz", "version": "2.0", "day": 4}}
+    assert got == {"release": {"ecosystem": "heron", "package": "libz", "version": "2.0", "day": 4,
+                               "requires": []}}
 
 
 def test_no_ecosystem_means_plain_and_the_record_says_so(fleet, post):
     got = expect(post(fleet.feed, "/releases",
                       {"package": "libz", "version": "1.0.0", "day": 0}), 201).json()
     assert got == {"release": {"ecosystem": "plain", "package": "libz", "version": "1.0.0",
-                               "day": 0}}
+                               "day": 0, "requires": []}}
     # explicit plain is the same package
     expect(post(fleet.feed, "/releases", release("plain", "libz", "1.0.0")), 409,
            "already_released")
