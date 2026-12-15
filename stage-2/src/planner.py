@@ -34,7 +34,21 @@ QUEUE_DAYS_CAP = 24.0
 LOOKAHEAD_CAP = 60                      # days searched for a deployment's next free day
 EXPLOIT_FACTOR = 10
 OVERDUE_FACTOR = 5
+OVERDUE_EXTRA = OVERDUE_FACTOR - 1
 PREFIX_DAYS = 96
+
+
+_DECAY = [1.0 - math.exp(-t / 10.0) for t in range(1024)]
+_FLAGGED = [float(EXPLOIT_FACTOR * k) for k in range(PREFIX_DAYS + 1)]
+
+
+def _decay(t: int) -> float:
+    """The share of eventual exploitation seen `t` days after publication."""
+    if t <= 0:
+        return 0.0
+    if t < len(_DECAY):
+        return _DECAY[t]
+    return 1.0 - math.exp(-t / 10.0)
 
 
 def next_gap(state: State, dep, day: int) -> int:
@@ -51,6 +65,7 @@ class _Projector:
     def __init__(self, state: State, day: int):
         self.state, self.day = state, day
         self._prefix: dict[str, list[float]] = {}
+        self._entries: dict[str, tuple] = {}
 
     def _multipliers(self, advisory_id: str) -> list[float]:
         """Prefix sums of the expected exploitation factor for day offsets 0, 1, ..."""
@@ -59,43 +74,46 @@ class _Projector:
             return hit
         adv = self.state.advisories[advisory_id]
         day = self.day
-        total = [0.0]
         if adv.exploited_day is not None and adv.exploited_day <= day:
-            for _ in range(PREFIX_DAYS):
-                total.append(total[-1] + float(EXPLOIT_FACTOR))
+            total = _FLAGGED
         else:
             q = adv.likelihood / 1000.0
-            published = adv.published_day
-
-            def seen(t: int) -> float:
-                return q * (1.0 - math.exp(-(t - published) / 10.0)) if t > published else 0.0
-
-            now = seen(day)
+            base = day - adv.published_day
+            now = q * _decay(base)
             rest = 1.0 - now
+            scale = (EXPLOIT_FACTOR - 1) / rest if rest > 1e-12 else 0.0
+            total = [0.0] * (PREFIX_DAYS + 1)
+            running = 0.0
             for k in range(PREFIX_DAYS):
-                p = 0.0 if rest <= 1e-12 else max(0.0, (seen(day + k) - now) / rest)
-                total.append(total[-1] + 1.0 + (EXPLOIT_FACTOR - 1) * p)
+                p = (q * _decay(base + k) - now) * scale
+                running += 1.0 + (p if p > 0.0 else 0.0)
+                total[k + 1] = running
         self._prefix[advisory_id] = total
         return total
 
     def value(self, advisory_id: str, crit: int, fix_by: int, horizon: float) -> float:
         """crit * severity * sum over the horizon of exploit factor x overdue factor."""
-        adv = self.state.advisories[advisory_id]
-        prefix = self._multipliers(advisory_id)
-        whole = min(int(horizon), PREFIX_DAYS - 2)
-        frac = horizon - whole if horizon < PREFIX_DAYS - 2 else 0.0
-        first_over = max(0, min(fix_by - self.day + 1, PREFIX_DAYS))
-
-        def upto(n: int) -> float:
-            """Sum of the first `n` offsets' factors, overdue days counted x5."""
-            if n <= first_over:
-                return prefix[n]
-            return prefix[n] + (OVERDUE_FACTOR - 1) * (prefix[n] - prefix[first_over])
-
-        weight = upto(whole)
+        entry = self._entries.get(advisory_id)
+        if entry is None:
+            entry = (self._multipliers(advisory_id), self.state.advisories[advisory_id].severity)
+            self._entries[advisory_id] = entry
+        prefix, severity = entry
+        if horizon < PREFIX_DAYS - 2:
+            whole = int(horizon)
+            frac = horizon - whole
+        else:
+            whole, frac = PREFIX_DAYS - 2, 0.0
+        first_over = fix_by - self.day + 1
+        if first_over < 0:
+            first_over = 0
+        if whole <= first_over:
+            weight = prefix[whole]
+        else:
+            weight = prefix[whole] + OVERDUE_EXTRA * (prefix[whole] - prefix[first_over])
         if frac > 0.0:
-            weight += frac * (upto(whole + 1) - upto(whole))
-        return crit * adv.severity * weight
+            step = prefix[whole + 1] - prefix[whole]
+            weight += frac * (step * OVERDUE_FACTOR if whole >= first_over else step)
+        return crit * severity * weight
 
 
 def _oversubscription(state: State, day: int, slots: int) -> float:
@@ -251,19 +269,6 @@ def _select(pairs: list[_Pair], slots: int) -> None:
         pair.chosen, pair.gain = key, gain
         book.count[key] = book.count.get(key, 0) + 1
 
-    def settle() -> None:
-        """Every pair moves to a paid-for group that is better for it, at no extra slot."""
-        moved = True
-        while moved:
-            moved = False
-            for key in sorted(book.selected):
-                if key not in book.selected or key not in members:
-                    continue
-                for pair, gain in members[key]:
-                    if pair.chosen != key and improvement(pair, gain) > 0.0:
-                        place(key, pair, gain)
-                        moved = True
-
     heap = [(-m, key) for key, m in ((k, marginal(k)) for k in members) if m > 0.0]
     heapq.heapify(heap)
     while heap and len(book.selected) < slots:
@@ -279,17 +284,16 @@ def _select(pairs: list[_Pair], slots: int) -> None:
         for pair, gain in members[key]:
             if improvement(pair, gain) > 0.0:
                 place(key, pair, gain)
-        settle()
         for old in book.freed:
             if old in members and old not in book.selected:
                 m = marginal(old)
                 if m > 0.0:
                     heapq.heappush(heap, (-m, old))
         book.freed.clear()
-    _fill_idle(pairs, book, place, settle)
+    _fill_idle(pairs, book, place)
 
 
-def _fill_idle(pairs: list[_Pair], book: _Slots, place, settle) -> None:
+def _fill_idle(pairs: list[_Pair], book: _Slots, place) -> None:
     """Rule: with a slot free, no eligible upgrade may be left out. Take the best remaining."""
     rest = sorted((p for p in pairs if p.chosen is None),
                   key=lambda p: (-p.best[1], p.dep_id, p.pk))
@@ -305,4 +309,3 @@ def _fill_idle(pairs: list[_Pair], book: _Slots, place, settle) -> None:
             if free or len(book.selected) < book.slots:
                 place(_group_key(pair, vidx), pair, gain)
                 break
-        settle()
