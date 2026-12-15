@@ -96,21 +96,14 @@ class _Projector:
         self._prefix[advisory_id] = total
         return total
 
-    def value(self, advisory_id: str, crit: int, fix_by: int, horizon: float) -> float:
-        """crit * severity * sum over the horizon of exploit factor x overdue factor."""
-        entry = self._entries.get(advisory_id)
-        if entry is None:
-            entry = (self._multipliers(advisory_id), self.state.advisories[advisory_id].severity)
-            self._entries[advisory_id] = entry
-        prefix, severity = entry
+    @staticmethod
+    def _upto(prefix: list, horizon: float, first_over: int) -> float:
+        """Expected weight (before crit and severity) of the first `horizon` days."""
         if horizon < PREFIX_DAYS - 2:
             whole = int(horizon)
             frac = horizon - whole
         else:
             whole, frac = PREFIX_DAYS - 2, 0.0
-        first_over = fix_by - self.day + 1
-        if first_over < 0:
-            first_over = 0
         if whole <= first_over:
             weight = prefix[whole]
         else:
@@ -118,6 +111,25 @@ class _Projector:
         if frac > 0.0:
             step = prefix[whole + 1] - prefix[whole]
             weight += frac * (step * OVERDUE_FACTOR if whole >= first_over else step)
+        return weight
+
+    def value(self, advisory_id: str, crit: int, fix_by: int, horizon: float,
+              free: int = 0) -> float:
+        """crit * severity * sum over the horizon of exploit factor x overdue factor, with the
+        first `free` days (an acceptance) weighing nothing."""
+        entry = self._entries.get(advisory_id)
+        if entry is None:
+            entry = (self._multipliers(advisory_id), self.state.advisories[advisory_id].severity)
+            self._entries[advisory_id] = entry
+        prefix, severity = entry
+        first_over = fix_by - self.day + 1
+        if first_over < 0:
+            first_over = 0
+        weight = self._upto(prefix, horizon, first_over)
+        if free > 0:
+            if free >= horizon:
+                return 0.0
+            weight -= self._upto(prefix, free, first_over)
         return crit * severity * weight
 
 
@@ -140,10 +152,12 @@ def _oversubscription(state: State, day: int, slots: int) -> float:
 class _Dep:
     """One eligible deployment during one planning run."""
     __slots__ = ("dep_id", "state", "crit", "running", "clients", "items", "by_pk", "open_sets",
-                 "horizon", "moves", "gain", "kept", "gains", "newer_cache", "failed")
+                 "horizon", "moves", "gain", "kept", "gains", "newer_cache", "failed", "free",
+                 "owed_sets", "day", "team")
 
-    def __init__(self, state: State, dep, items: dict, horizon: float):
+    def __init__(self, state: State, dep, items: dict, horizon: float, day: int):
         self.state, self.dep_id, self.crit = state, dep.deployment_id, dep.criticality
+        self.day, self.team = day, dep.team_id
         graph = dep.graph
         if graph is None:
             running = {pk: sort_key(pk[0], text) for pk, text in dep.packages.items()}
@@ -161,6 +175,13 @@ class _Dep:
             by_pk.setdefault(exposure.pk, []).append(adv_id)
         self.by_pk = by_pk
         self.open_sets = {pk: frozenset(ids) for pk, ids in by_pk.items()}
+        self.free: dict[str, int] = {}          # advisory -> days of the plan's horizon accepted
+        for adv_id in items:
+            until = state.accepted_until(self.dep_id, adv_id, day)
+            if until is not None:
+                self.free[adv_id] = until - day + 1
+        self.owed_sets = {pk: frozenset(a for a in ids if a not in self.free)
+                          for pk, ids in by_pk.items()}
         self.moves: dict[tuple, int] = {}       # pk -> release index, the plan so far
         self.gain = 0.0
         self.kept: dict[tuple, tuple] = {}
@@ -300,7 +321,7 @@ class _Planner:  # pylint: disable=too-many-instance-attributes
             if not state.eligible_day(dep, self.day):
                 continue
             horizon = next_gap(state, dep, self.day) + self.allowance
-            self.deps.append(_Dep(state, dep, state.exposures[dep_id], horizon))
+            self.deps.append(_Dep(state, dep, state.exposures[dep_id], horizon, self.day))
 
     @staticmethod
     def group(dp: _Dep, pk: tuple, i: int) -> tuple:
@@ -311,7 +332,8 @@ class _Planner:  # pylint: disable=too-many-instance-attributes
     def _kept(self, dp: _Dep, pk: tuple) -> tuple:
         hit = dp.kept.get(pk)
         if hit is None:
-            values = {a: self.projector.value(a, dp.crit, dp.items[a].fix_by, dp.horizon)
+            values = {a: self.projector.value(a, dp.crit, dp.items[a].fix_by, dp.horizon,
+                                              dp.free.get(a, 0))
                       for a in dp.by_pk.get(pk, ())}
             hit = dp.kept[pk] = (values, sum(values.values()))
         return hit
@@ -329,8 +351,9 @@ class _Planner:  # pylint: disable=too-many-instance-attributes
             cost = values.get(adv_id)
             if cost is None:
                 adv = state.advisories[adv_id]
+                until = self.state.accepted_until(dp.dep_id, adv_id, self.day)
                 cost = self.projector.value(adv_id, dp.crit, self.day + fix_days(adv.severity),
-                                            dp.horizon)
+                                            dp.horizon, 0 if until is None else until - self.day + 1)
             gain -= cost
         dp.gains[(pk, i)] = gain
         return gain
@@ -502,6 +525,8 @@ class _Planner:  # pylint: disable=too-many-instance-attributes
                 if found is None:
                     continue
                 new, gain = found
+                if gain <= 0.0 and not self._closes(b.dp, new):
+                    continue
                 fresh = len({self.group(b.dp, pk, i) for pk, i in new} - self.taken)
                 if len(self.taken) + fresh > self.slots:
                     continue
@@ -514,12 +539,24 @@ class _Planner:  # pylint: disable=too-many-instance-attributes
             for _, _, _, b in scored:
                 if len(self.taken) >= self.slots:
                     break
+                found = self.added(b, False)
+                if found is None or (found[1] <= 0.0 and not self._closes(b.dp, found[0])):
+                    continue
                 if self.try_place(b, False):
                     progress = True
                     placed = True
             if not progress:
                 break
         return placed
+
+    @staticmethod
+    def _closes(dp: _Dep, moves) -> bool:
+        """Whether the moves close an exposure that is not accepted on the plan's day (R4)."""
+        for pk, i in moves:
+            owed = dp.owed_sets.get(pk)
+            if owed and not owed <= dp.state.coverage(pk).covering[i]:
+                return True
+        return False
 
     def _close_exactly(self) -> bool:
         """Exact search for closing sets the bounded bundle search missed."""
@@ -529,7 +566,7 @@ class _Planner:  # pylint: disable=too-many-instance-attributes
             for pk in sorted(dp.by_pk):
                 if len(taken) >= slots:
                     return placed
-                if pk in dp.moves:
+                if pk in dp.moves or not dp.owed_sets[pk]:
                     continue
                 memo = dp.failed.get(pk)
                 if memo is not None and memo[0] == len(dp.moves) and (
@@ -538,7 +575,7 @@ class _Planner:  # pylint: disable=too-many-instance-attributes
                 cover = state.coverage(pk)
                 if cover is None:
                     continue
-                open_set = dp.open_sets[pk]
+                open_set = dp.owed_sets[pk]
                 pruned = capped = False
                 hit = None
                 base = dp.moves

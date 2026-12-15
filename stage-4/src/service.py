@@ -23,6 +23,9 @@ from ecosystems import sort_key
 from versions import is_ident
 
 
+LATE_DAYS = 14                  # how far below the highest day a scan may be dated
+
+
 class ApiError(Exception):
     def __init__(self, status: int, code: str, message: str):
         super().__init__(message)
@@ -62,6 +65,7 @@ class Route:
     handler: Callable
     keyed: bool = False
     public: bool = False
+    late: bool = False          # may be dated up to 14 days before the highest day (scans)
 
 
 ALL_READERS = frozenset({"team", "ops"})
@@ -72,13 +76,15 @@ class Service:
         self.store = store
         self.lock = threading.RLock()
         self.state = store.load()
+        self.state.settle()
         self.routes = self._routes()
 
     # ---- routing -----------------------------------------------------------------------
 
     def _routes(self) -> list[Route]:
-        def route(method, pattern, callers, handler, keyed=False, public=False):
-            return Route(method, re.compile(pattern), frozenset(callers), handler, keyed, public)
+        def route(method, pattern, callers, handler, keyed=False, public=False, late=False):
+            return Route(method, re.compile(pattern), frozenset(callers), handler, keyed, public,
+                         late)
 
         seg = r"([^/]+)"
         return [
@@ -91,15 +97,20 @@ class Service:
             route("POST", r"/advisories", ("feed",), self._advisories, keyed=True),
             route("POST", rf"/advisories/{seg}/exploited", ("feed",), self._exploited,
                   keyed=True),
+            route("POST", rf"/advisories/{seg}/amendments", ("feed",), self._amend, keyed=True),
+            route("POST", rf"/advisories/{seg}/withdrawal", ("feed",), self._withdraw,
+                  keyed=True),
             route("GET", rf"/advisories/{seg}", ("ops",), self._get_advisory),
             route("GET", rf"/deployments/{seg}", ("team", "ops"), self._get_deployment),
-            route("POST", rf"/deployments/{seg}/scans", ("scanner",), self._scans, keyed=True),
+            route("POST", rf"/deployments/{seg}/scans", ("scanner",), self._scans, keyed=True,
+                  late=True),
             route("POST", rf"/deployments/{seg}/changes", ("ops",), self._changes, keyed=True),
             route("GET", r"/exposures", ("team", "ops"), self._exposures),
             route("GET", r"/summary", ("ops",), self._summary),
             route("POST", r"/plans", ("ops",), self._plans, keyed=True),
             route("POST", r"/yanks", ("feed",), self._yanks, keyed=True),
             route("POST", r"/freezes", ("team", "ops"), self._freezes, keyed=True),
+            route("POST", r"/acceptances", ("team", "ops"), self._accept, keyed=True),
         ]
 
     def handle(self, req: Request) -> tuple[int, bytes, dict | None]:
@@ -133,6 +144,7 @@ class Service:
             raise ApiError(404, "not_found", "no such route")
         route, args = matched
         with self.lock:
+            self.state.settle()
             ctx = Context(self, req, args)
             if route.public:
                 status, body = route.handler(ctx)
@@ -158,7 +170,8 @@ class Service:
                 return status, dump(response)
             raise ApiError(409, "idempotency_key_reuse", "key used for another request")
         ops: list = []
-        if "day" in data and data["day"] < state.highest_day:
+        if "day" in data and data["day"] < (max(state.highest_day - LATE_DAYS, state.base)
+                                            if route.late else state.highest_day):
             outcome = Outcome(409, error_body("stale_time", "day is before the highest day"), [])
         else:
             try:
@@ -189,6 +202,7 @@ class Service:
     def _reset(self, ctx: "Context") -> tuple[int, Any]:
         body = validate_reset(v.parse_json(ctx.req.body))
         new_state = State.from_reset(body)
+        new_state.settle()
         self.store.replace(new_state)
         self.state = new_state
         return 204, None
@@ -202,6 +216,7 @@ class Service:
             new_state = State.from_doc(doc)
         except ValueError:
             raise v.Invalid("not an export of this service") from None
+        new_state.settle()
         self.store.replace(new_state)
         self.state = new_state
         return 204, None
@@ -224,26 +239,38 @@ class Service:
         return 200, {"deployment": history.deployment_at(dep, day)}
 
     def _summary(self, ctx) -> tuple[int, Any]:
-        day = self._as_of(ctx)
-        if day is None:
-            return 200, self.state.summary()
-        return 200, history.PastView(self.state, day).summary()
+        params = self._params(ctx)
+        read = self._read(params)
+        return 200, read.summary()
 
-    def _as_of(self, ctx: "Context", params: dict | None = None) -> int | None:
+    @staticmethod
+    def _params(ctx: "Context") -> dict:
+        params: dict[str, str] = {}
+        for name, value in parse_qsl(ctx.req.query, keep_blank_values=True):
+            params.setdefault(name, value)
+        return params
+
+    def _as_of(self, ctx: "Context") -> int | None:
         """The validated `as_of` of the request, or None to read the present."""
-        if params is None:
-            params = {}
-            for name, value in parse_qsl(ctx.req.query, keep_blank_values=True):
-                params.setdefault(name, value)
+        params = self._params(ctx)
         if "as_of" not in params:
             return None
         day = history.parse_as_of(params["as_of"], self.state)
         return None if day == self.state.highest_day else day
 
+    def _read(self, params: dict) -> history.Read:
+        """The read named by `as_of` and `known` (validated in that order)."""
+        state = self.state
+        as_of = None
+        if "as_of" in params:
+            as_of = history.parse_as_of(params["as_of"], state)
+        cut = None
+        if "known" in params:
+            cut = state.cut_for(history.parse_known(params["known"], as_of, state))
+        return history.Read(state, state.highest_day if as_of is None else as_of, cut)
+
     def _exposures(self, ctx: "Context") -> tuple[int, Any]:
-        params: dict[str, str] = {}
-        for name, value in parse_qsl(ctx.req.query, keep_blank_values=True):
-            params.setdefault(name, value)
+        params = self._params(ctx)
         limit = 100
         if "limit" in params:
             text = params["limit"]
@@ -259,27 +286,18 @@ class Service:
         eco = None
         if "ecosystem" in params:
             eco = v.ecosystem_name(params["ecosystem"])
-        past = self._as_of(ctx, params)
+        read = self._read(params)
         only = params.get("deployment_id")
         state = self.state
         if only is not None:
             dep = state.deps.get(only)
             if dep is None or (ctx.kind == "team" and dep.team_id != ctx.team_id):
                 raise ApiError(404, "not_found", "unknown deployment")
-        team = ctx.team_id if ctx.kind == "team" else None
-        if past is not None:
-            rows = history.rows_at(state, team, only, eco, past)
-            if after is not None:
-                rows = rows[bisect.bisect_right(rows, after, key=lambda r: (r[0], r[1])):]
-            view = history.PastView(state, past)
-            return 200, {"exposures": [view.row(*r) for r in rows[:limit]],
-                         "has_more": len(rows) > limit}
-        keys = state.exposure_rows(team, only, eco)
+        rows = read.rows(ctx.team_id if ctx.kind == "team" else None, only, eco)
         if after is not None:
-            keys = keys[bisect.bisect_right(keys, after):]
-        page = keys[:limit]
-        return 200, {"exposures": [state.exposure_json(d, a) for d, a in page],
-                     "has_more": len(keys) > limit}
+            rows = rows[bisect.bisect_right(rows, after, key=lambda r: (r[0], r[1])):]
+        return 200, {"exposures": [read.row(*r) for r in rows[:limit]],
+                     "has_more": len(rows) > limit}
 
     # ---- keyed writes (check -> parse -> run) ------------------------------------------
 
@@ -331,7 +349,7 @@ class Service:
         return Outcome(201, {"release": {"ecosystem": pk[0], "package": pk[1],
                                          "version": run["version"], "day": run["day"],
                                          "requires": wanted}},
-                       [["release", pk[0], pk[1], run["version"], wanted]])
+                       [["release", pk[0], pk[1], run["version"], wanted, run["day"]]])
 
     def _advisories(self, ctx: "Context", check=False, parse=False, run=None):
         if check:
@@ -354,9 +372,61 @@ class Service:
                "package": run["package"], "ranges": run["ranges"], "severity": run["severity"],
                "likelihood": run["likelihood"], "published_day": run["day"],
                "exploited_day": None}
-        return Outcome(201, {"advisory": adv}, [["advisory", adv]])
+        return Outcome(201, {"advisory": {**adv, "amended_day": None, "withdrawn_day": None}},
+                       [["advisory", adv]])
 
     def _exploited(self, ctx: "Context", check=False, parse=False, run=None):
+        if check:
+            if ctx.args[0] not in self.state.advisories:
+                raise ApiError(404, "not_found", "unknown advisory")
+            return None
+        if parse:
+            data = v.fields(v.parse_json(ctx.req.body), ("day",), ("since",))
+            v.day(data["day"])
+            if "since" in data:
+                v.integer(data["since"], "since", 0, data["day"])
+            return data
+        adv = self.state.advisories[ctx.args[0]]
+        if adv.withdrawn_day is not None:
+            raise ApiError(409, "withdrawn", "advisory is withdrawn")
+        if adv.exploited_day is not None:
+            raise ApiError(409, "already_exploited", "advisory already flagged")
+        since = run.get("since", run["day"])
+        if since < adv.published_day:
+            raise ApiError(409, "before_publication", "since is before the publication")
+        body = adv.to_json()
+        body["exploited_day"] = since
+        return Outcome(200, {"advisory": body}, [["exploited", adv.advisory_id, since]])
+
+    def _amend(self, ctx: "Context", check=False, parse=False, run=None):
+        if check:
+            if ctx.args[0] not in self.state.advisories:
+                raise ApiError(404, "not_found", "unknown advisory")
+            return None
+        if parse:
+            data = v.fields(v.parse_json(ctx.req.body), ("day",), ("ranges", "severity"))
+            v.day(data["day"])
+            if "ranges" not in data and "severity" not in data:
+                raise v.Invalid("ranges or severity is required")
+            if "ranges" in data:
+                v.ranges(data["ranges"], self.state.advisories[ctx.args[0]].pk[0])
+            if "severity" in data:
+                v.integer(data["severity"], "severity", 0, 100)
+            return data
+        adv = self.state.advisories[ctx.args[0]]
+        if adv.withdrawn_day is not None:
+            raise ApiError(409, "withdrawn", "advisory is withdrawn")
+        body = adv.to_json()
+        body["amended_day"] = run["day"]
+        if "ranges" in run:
+            body["ranges"] = run["ranges"]
+        if "severity" in run:
+            body["severity"] = run["severity"]
+        return Outcome(200, {"advisory": body},
+                       [["amend", adv.advisory_id, run["day"], run.get("ranges"),
+                         run.get("severity")]])
+
+    def _withdraw(self, ctx: "Context", check=False, parse=False, run=None):
         if check:
             if ctx.args[0] not in self.state.advisories:
                 raise ApiError(404, "not_found", "unknown advisory")
@@ -366,11 +436,34 @@ class Service:
             v.day(data["day"])
             return data
         adv = self.state.advisories[ctx.args[0]]
-        if adv.exploited_day is not None:
-            raise ApiError(409, "already_exploited", "advisory already flagged")
+        if adv.withdrawn_day is not None:
+            raise ApiError(409, "withdrawn", "advisory is withdrawn")
         body = adv.to_json()
-        body["exploited_day"] = run["day"]
-        return Outcome(200, {"advisory": body}, [["exploited", adv.advisory_id, run["day"]]])
+        body["withdrawn_day"] = run["day"]
+        return Outcome(200, {"advisory": body}, [["withdraw", adv.advisory_id, run["day"]]])
+
+    def _accept(self, ctx: "Context", check=False, parse=False, run=None):
+        if check:
+            return None
+        if parse:
+            data = v.fields(v.parse_json(ctx.req.body),
+                            ("deployment_id", "advisory_id", "until", "day"))
+            v.ident(data["deployment_id"], "deployment_id")
+            v.ident(data["advisory_id"], "advisory_id")
+            v.day(data["day"])
+            v.integer(data["until"], "until", data["day"])
+            return data
+        state = self.state
+        dep = state.deps.get(run["deployment_id"])
+        if dep is None or (ctx.kind == "team" and dep.team_id != ctx.team_id):
+            raise ApiError(404, "not_found", "unknown deployment")
+        if run["advisory_id"] not in state.exposures.get(dep.deployment_id, ()):
+            raise ApiError(409, "not_exposed", "the deployment has no open exposure to it")
+        return Outcome(201, {"acceptance": {"deployment_id": dep.deployment_id,
+                                            "advisory_id": run["advisory_id"],
+                                            "from": run["day"], "until": run["until"]}},
+                       [["accept", dep.deployment_id, run["advisory_id"], run["day"],
+                         run["until"]]])
 
     def _scans(self, ctx: "Context", check=False, parse=False, run=None):
         if check:
@@ -400,9 +493,10 @@ class Service:
                 raise ApiError(409, "unknown_release", "package or version not released")
         dep = state.deps[ctx.args[0]]
         shown = dep.to_json()
-        shown["packages"] = [{"ecosystem": e, "package": p, "version": ver}
-                             for e, p, ver in packages]
-        shown["last_scan_day"] = run["day"]
+        if not dep.scans or run["day"] >= dep.scan_days[-1]:     # the newest scan by (day, seq)
+            shown["packages"] = [{"ecosystem": e, "package": p, "version": ver}
+                                 for e, p, ver in packages]
+            shown["last_scan_day"] = run["day"]
         return Outcome(200, {"deployment": shown}, [["scan", dep.deployment_id, run["day"],
                                                      packages]])
 
