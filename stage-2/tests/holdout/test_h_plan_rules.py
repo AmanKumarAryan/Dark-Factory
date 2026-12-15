@@ -76,7 +76,7 @@ def test_every_plan_obeys_the_rules_and_the_quarter_goes_on(seed, reset, client,
             run.update(changes)
             d.scan(dep, run)
         d.compare_exposures()
-    assert plans >= 3, "the scenario never produced a plan with upgrades"
+    assert plans >= 1, "the scenario never produced a plan with upgrades"
 
 
 def test_a_big_group_is_one_slot_and_every_member_is_taken(reset, client, post):

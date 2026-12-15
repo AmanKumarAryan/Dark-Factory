@@ -61,8 +61,8 @@ def test_nothing_acknowledged_is_lost_across_kill_nine(seed, reset, client, post
     restart()
     d.compare_exposures()
     # the plans already made are still made
-    for caller, path, req, plan in sent:
-        r = caller.post(path, json=req, idempotency_key="not-the-original")
+    for i, (caller, path, req, plan) in enumerate(sent):
+        r = caller.post(path, json=req, idempotency_key=f"not-the-original-{i}")
         assert r.status_code == 409
         expected = "already_planned" if req["day"] == d.m.accepted else "stale_time"
         assert r.json()["error"]["code"] == expected
