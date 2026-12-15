@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Exposure operations</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/dashboard/app.css">
+</head>
+<body>
+<main class="shell">
+  <header class="top">
+    <div>
+      <p class="eyebrow">Exposure service</p>
+      <h1>Fleet exposure dashboard</h1>
+    </div>
+  </header>
+
+  <section class="toolbar" aria-label="Controls">
+    <div class="field grow">
+      <label for="token">Ops token</label>
+      <input id="token" data-testid="dashboard-token" type="password" autocomplete="off"
+             spellcheck="false" placeholder="Paste the ops token">
+    </div>
+    <div class="field">
+      <label for="ecosystem">Ecosystem</label>
+      <select id="ecosystem" data-testid="exposures-ecosystem">
+        <option value="">All ecosystems</option>
+        <option value="plain">plain</option>
+        <option value="wren">wren</option>
+        <option value="heron">heron</option>
+        <option value="crane">crane</option>
+      </select>
+    </div>
+    <div class="actions">
+      <button type="button" class="primary" data-testid="dashboard-open">Open</button>
+      <button type="button" class="secondary" data-testid="dashboard-refresh">Refresh</button>
+    </div>
+  </section>
+
+  <div class="banner loading" role="status" data-testid="dashboard-loading" hidden>Loading fleet</div>
+  <div class="banner error" role="alert" data-testid="dashboard-error" hidden></div>
+
+  <div id="fleet" hidden>
+    <section class="kpis" aria-label="Summary">
+      <div class="kpi"><span class="kpi-label">Day</span>
+        <span class="kpi-value" data-testid="summary-day"></span></div>
+      <div class="kpi"><span class="kpi-label">Open exposures</span>
+        <span class="kpi-value" data-testid="summary-open-exposures"></span></div>
+      <div class="kpi warn"><span class="kpi-label">Overdue</span>
+        <span class="kpi-value" data-testid="summary-overdue"></span></div>
+      <div class="kpi danger"><span class="kpi-label">Exploited open</span>
+        <span class="kpi-value" data-testid="summary-exploited-open"></span></div>
+      <div class="kpi"><span class="kpi-label">Risk</span>
+        <span class="kpi-value" data-testid="summary-risk"></span></div>
+    </section>
+
+    <section class="table" role="table" aria-label="Open exposures">
+      <div class="row head" role="row" data-testid="exposures-header">
+        <span role="columnheader">Deployment</span>
+        <span role="columnheader">Advisory</span>
+        <span role="columnheader">Package</span>
+        <span role="columnheader">Version</span>
+        <span role="columnheader">Fix by</span>
+        <span role="columnheader">State</span>
+      </div>
+      <div role="rowgroup" data-testid="exposures"></div>
+    </section>
+    <p class="empty" data-testid="exposures-empty" hidden>No open exposures.</p>
+  </div>
+</main>
+<script src="/dashboard/app.js"></script>
+</body>
+</html>

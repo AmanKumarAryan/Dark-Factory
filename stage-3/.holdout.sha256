@@ -1,0 +1,12 @@
+{
+  "algorithm": "sha256",
+  "files": {
+    "_h3.py": "bdea36ae2c403a0e5ffc800de2f5ed30b4d7fdd68ca18d4366da6b1acf1909e2",
+    "test_h_edges3.py": "0c3519c7a8069911c12379e7359d658899d8f884110fc9c8f5dd7f4c6926929f",
+    "test_h_quality3.py": "835fdc753cdc42e544a77c45b4e1fc8b314254f50a3c72c7c33e6a0b48aaf945",
+    "test_h_rules_random.py": "01ca8f481e2a74ab622a3c373399c4b237356a1af3352a7f65d47f87e58afe89",
+    "test_h_time_machine.py": "97826e06decbbc1d0d16570cfeeb6df1b0853e9962c8e142526bf21a6a2d80fc",
+    "test_h_upgrade3.py": "972ad183d3b463b0b3b0798de97ec69e198bfb017b95838e0d09e0509d7e9bc6"
+  },
+  "version": 1
+}
