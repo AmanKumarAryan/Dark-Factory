@@ -1,7 +1,9 @@
 """HTTP front end: a threaded HTTP/1.1 server that hands parsed requests to `Service`."""
 from __future__ import annotations
 
+import os
 import socket
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -35,8 +37,10 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
-    def log_message(self, *_args) -> None:
-        return None
+    def log_message(self, format: str, *args) -> None:  # noqa: A002 - stdlib signature
+        """Access lines go to stderr only when EXPOSURE_ACCESS_LOG is set."""
+        if os.environ.get("EXPOSURE_ACCESS_LOG"):
+            sys.stderr.write("%s %s\n" % (self.address_string(), format % args))
 
     def _body(self) -> bytes | None:
         if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
