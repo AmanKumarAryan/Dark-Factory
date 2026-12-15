@@ -4,7 +4,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from versions import is_ident, is_package, parse_version
+from ecosystems import DEFAULT, ECOSYSTEMS, sort_key
+from versions import is_ident, is_package
 
 
 class Invalid(Exception):
@@ -75,9 +76,22 @@ def package(value: Any) -> str:
     return value
 
 
-def version(value: Any, name: str = "version") -> str:
-    if parse_version(value) is None:
-        raise Invalid(f"{name} is not a valid version")
+def ecosystem(data: dict) -> str:
+    """The ecosystem a body names (optional, default `plain`); anything else is invalid."""
+    if "ecosystem" not in data:
+        return DEFAULT
+    return ecosystem_name(data["ecosystem"])
+
+
+def ecosystem_name(value: Any) -> str:
+    if not isinstance(value, str) or value not in ECOSYSTEMS:
+        raise Invalid("ecosystem must be one of plain, wren, heron, crane")
+    return value
+
+
+def version(value: Any, eco: str = DEFAULT, name: str = "version") -> str:
+    if sort_key(eco, value) is None:
+        raise Invalid(f"{name} is not a valid {eco} version")
     return value
 
 
@@ -100,7 +114,7 @@ def criticality(value: Any) -> int:
     return integer(value, "criticality", 1, 5)
 
 
-def ranges(value: Any) -> list[dict]:
+def ranges(value: Any, eco: str = DEFAULT) -> list[dict]:
     if not isinstance(value, list) or not 1 <= len(value) <= 10:
         raise Invalid("ranges must hold 1 to 10 entries")
     out = []
@@ -108,10 +122,10 @@ def ranges(value: Any) -> list[dict]:
         item = fields(item, ("introduced", "fixed"))
         lo, hi = item["introduced"], item["fixed"]
         if lo is not None:
-            version(lo, "introduced")
+            version(lo, eco, "introduced")
         if hi is not None:
-            version(hi, "fixed")
-        if lo is not None and hi is not None and not parse_version(lo) < parse_version(hi):
+            version(hi, eco, "fixed")
+        if lo is not None and hi is not None and not sort_key(eco, lo) < sort_key(eco, hi):
             raise Invalid("introduced must be older than fixed")
         out.append({"introduced": lo, "fixed": hi})
     return out

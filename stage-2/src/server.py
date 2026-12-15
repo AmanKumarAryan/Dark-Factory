@@ -73,21 +73,25 @@ class Handler(BaseHTTPRequestHandler):
         body = self._body()
         if body is None:
             self.close_connection = True
-            self._send(422, dump(error_body("validation_failed", "bad request body framing")))
+            self._send(422, dump(error_body("validation_failed", "bad request body framing")),
+                       None)
             return
         parts = urlsplit(self.path)
         headers = {name.lower(): value for name, value in self.headers.items()}
-        status, payload = self.server.service.handle(
+        status, payload, extra = self.server.service.handle(
             Request(self.command, parts.path, parts.query, headers, body))
-        self._send(status, payload)
+        self._send(status, payload, extra)
 
-    def _send(self, status: int, payload: bytes) -> None:
+    def _send(self, status: int, payload: bytes, extra: dict | None) -> None:
         head = [f"HTTP/1.1 {status} {_REASONS.get(status, 'Status')}"]
         if status != 204:
-            head.append("Content-Type: application/json")
+            if extra is None or "Content-Type" not in extra:
+                head.append("Content-Type: application/json")
             head.append(f"Content-Length: {len(payload)}")
         else:
             payload = b""
+        for name, value in (extra or {}).items():
+            head.append(f"{name}: {value}")
         if self.close_connection:
             head.append("Connection: close")
         data = ("\r\n".join(head) + "\r\n\r\n").encode("ascii") + payload

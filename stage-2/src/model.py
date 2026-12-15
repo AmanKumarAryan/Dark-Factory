@@ -2,6 +2,9 @@
 
 All mutation goes through `State.apply(op)`. The same operations are written to the journal
 and replayed on start-up, so replay rebuilds exactly what the live service had.
+
+A package is the pair `pk = (ecosystem, name)`. Versions are compared by the ecosystem's
+order key (`ecosystems.sort_key`); text is kept exactly as written.
 """
 from __future__ import annotations
 
@@ -10,10 +13,13 @@ import hashlib
 import json
 from typing import Any
 
-from versions import is_ident, is_package, parse_version
+import validation as val
+from ecosystems import DEFAULT, ECOSYSTEMS, sort_key
+from versions import is_ident, is_package
 
 FORMAT = "exposure-service-state"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
+STAGE1_VERSION = 1
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
 
 
@@ -33,56 +39,59 @@ class Deployment:
         self.team_id = team_id
         self.criticality = criticality
         self.set_windows(windows)
-        self.packages: dict[str, str] = {}
+        self.packages: dict[tuple, str] = {}       # (ecosystem, name) -> version text
         self.last_scan_day: int | None = None
 
     def set_windows(self, windows: list[int]) -> None:
         self.windows = list(windows)
         self.window_set = frozenset(windows)
 
+    def package_list(self) -> list[dict]:
+        return [{"ecosystem": e, "package": p, "version": v}
+                for (e, p), v in sorted(self.packages.items())]
+
     def to_json(self) -> dict:
         return {"deployment_id": self.deployment_id, "team_id": self.team_id,
                 "criticality": self.criticality, "windows": list(self.windows),
-                "packages": [{"package": p, "version": v}
-                             for p, v in sorted(self.packages.items())],
-                "last_scan_day": self.last_scan_day}
+                "packages": self.package_list(), "last_scan_day": self.last_scan_day}
 
 
 class Advisory:
-    __slots__ = ("advisory_id", "package", "ranges", "bounds", "severity", "likelihood",
+    __slots__ = ("advisory_id", "pk", "ranges", "bounds", "severity", "likelihood",
                  "published_day", "exploited_day")
 
-    def __init__(self, advisory_id: str, package: str, ranges: list[dict], severity: int,
+    def __init__(self, advisory_id: str, pk: tuple, ranges: list[dict], severity: int,
                  likelihood: int, published_day: int, exploited_day: int | None = None):
+        eco = pk[0]
         self.advisory_id = advisory_id
-        self.package = package
+        self.pk = pk
         self.ranges = ranges
-        self.bounds = [(parse_version(r["introduced"]) if r["introduced"] is not None else None,
-                        parse_version(r["fixed"]) if r["fixed"] is not None else None)
+        self.bounds = [(sort_key(eco, r["introduced"]) if r["introduced"] is not None else None,
+                        sort_key(eco, r["fixed"]) if r["fixed"] is not None else None)
                        for r in ranges]
         self.severity = severity
         self.likelihood = likelihood
         self.published_day = published_day
         self.exploited_day = exploited_day
 
-    def covers(self, triple: tuple[int, int, int]) -> bool:
+    def covers(self, key) -> bool:
         for lo, hi in self.bounds:
-            if (lo is None or triple >= lo) and (hi is None or triple < hi):
+            if (lo is None or key >= lo) and (hi is None or key < hi):
                 return True
         return False
 
     def to_json(self) -> dict:
-        return {"advisory_id": self.advisory_id, "package": self.package,
+        return {"advisory_id": self.advisory_id, "ecosystem": self.pk[0], "package": self.pk[1],
                 "ranges": [dict(r) for r in self.ranges], "severity": self.severity,
                 "likelihood": self.likelihood, "published_day": self.published_day,
                 "exploited_day": self.exploited_day}
 
 
 class Exposure:
-    __slots__ = ("package", "version", "opened_day", "fix_by")
+    __slots__ = ("pk", "version", "opened_day", "fix_by")
 
-    def __init__(self, package: str, version: str, opened_day: int, fix_by: int):
-        self.package = package
+    def __init__(self, pk: tuple, version: str, opened_day: int, fix_by: int):
+        self.pk = pk
         self.version = version
         self.opened_day = opened_day
         self.fix_by = fix_by
@@ -90,10 +99,10 @@ class Exposure:
 
 class Coverage:
     """Released versions of a package, ascending, and the advisories covering each."""
-    __slots__ = ("triples", "texts", "covering")
+    __slots__ = ("keys", "texts", "covering")
 
-    def __init__(self, triples: list, texts: list, covering: list):
-        self.triples, self.texts, self.covering = triples, texts, covering
+    def __init__(self, keys: list, texts: list, covering: list):
+        self.keys, self.texts, self.covering = keys, texts, covering
 
 
 def canonical(value: Any) -> str:
@@ -104,7 +113,7 @@ def checksum(state_doc: dict) -> str:
     return hashlib.sha256((FORMAT + ":" + canonical(state_doc)).encode("ascii")).hexdigest()
 
 
-class State:  # pylint: disable=too-many-instance-attributes
+class State:  # pylint: disable=too-many-instance-attributes,too-many-public-methods
     def __init__(self) -> None:
         self.callers: dict[str, str] = {}          # caller -> current token
         self.token_owner: dict[str, str] = {}      # current token -> caller
@@ -112,15 +121,18 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.teams: list[str] = []
         self.team_set: set[str] = set()
         self.deps: dict[str, Deployment] = {}
-        self.releases: dict[str, list[str]] = {}   # package -> versions ascending (text)
-        self.release_triples: dict[str, list] = {}
+        self.rel_keys: dict[tuple, list] = {}      # pk -> version keys ascending
+        self.rel_texts: dict[tuple, list] = {}     # pk -> release texts, same order
+        self.yanked: set[tuple] = set()            # (ecosystem, name, version key)
+        self.yank_list: list[tuple] = []           # (ecosystem, name, release text), in order
+        self.freezes: dict[str, list] = {}         # deployment -> [(from, until)]
         self.advisories: dict[str, Advisory] = {}
-        self.adv_by_pkg: dict[str, list[str]] = {}
+        self.adv_by_pkg: dict[tuple, list[str]] = {}
         self.exposures: dict[str, dict[str, Exposure]] = {}
         self.plans: dict[int, dict] = {}
         self.highest_day = 0
         self.idem: dict[tuple[str, str], tuple] = {}
-        self._coverage: dict[str, Coverage] = {}
+        self._coverage: dict[tuple, Coverage] = {}
 
     # ---- construction ------------------------------------------------------------------
 
@@ -153,13 +165,13 @@ class State:  # pylint: disable=too-many-instance-attributes
         if kind == "day":
             self.highest_day = max(self.highest_day, op[1])
         elif kind == "release":
-            self._add_release(op[1], op[2])
+            self._add_release((op[1], op[2]), op[3])
         elif kind == "advisory":
             self._add_advisory(op[1])
         elif kind == "exploited":
             self.advisories[op[1]].exploited_day = op[2]
         elif kind == "scan":
-            self._scan(op[1], op[2], op[3])
+            self._scan(op[1], op[2], [((e, p), v) for e, p, v in op[3]])
         elif kind == "change":
             dep = self.deps[op[1]]
             if op[2] is not None:
@@ -170,95 +182,134 @@ class State:  # pylint: disable=too-many-instance-attributes
             self._set_token(op[1], op[2])
         elif kind == "plan":
             self.plans[op[1]] = op[2]
+        elif kind == "yank":
+            self._yank(op[1], op[2], op[3])
+        elif kind == "freeze":
+            self.freezes.setdefault(op[1], []).append((op[2], op[3]))
         elif kind == "idem":
             self.idem[(op[1], op[2])] = (op[3], op[4], op[5], op[6])
         else:
             raise ValueError(f"unknown operation {kind!r}")
 
-    def _add_release(self, package: str, version: str) -> None:
-        texts = self.releases.setdefault(package, [])
-        triples = self.release_triples.setdefault(package, [])
-        triple = parse_version(version)
-        at = bisect.bisect_left(triples, triple)
-        triples.insert(at, triple)
-        texts.insert(at, version)
-        self._coverage.pop(package, None)
+    # ---- releases and yanks ------------------------------------------------------------
 
-    def has_release(self, package: str, version: str) -> bool:
-        triples = self.release_triples.get(package)
-        if not triples:
-            return False
-        triple = parse_version(version)
-        at = bisect.bisect_left(triples, triple)
-        return at < len(triples) and triples[at] == triple
+    def _add_release(self, pk: tuple, text: str) -> None:
+        keys = self.rel_keys.setdefault(pk, [])
+        texts = self.rel_texts.setdefault(pk, [])
+        key = sort_key(pk[0], text)
+        at = bisect.bisect_left(keys, key)
+        keys.insert(at, key)
+        texts.insert(at, text)
+        self._coverage.pop(pk, None)
+
+    def release_text(self, pk: tuple, text: str) -> str | None:
+        """The text as released of the release that is the same version as `text`."""
+        keys = self.rel_keys.get(pk)
+        if not keys:
+            return None
+        key = sort_key(pk[0], text)
+        at = bisect.bisect_left(keys, key)
+        if at < len(keys) and keys[at] == key:
+            return self.rel_texts[pk][at]
+        return None
+
+    def has_release(self, pk: tuple, text: str) -> bool:
+        return self.release_text(pk, text) is not None
+
+    def _yank(self, eco: str, package: str, text: str) -> None:
+        self.yanked.add((eco, package, sort_key(eco, text)))
+        self.yank_list.append((eco, package, text))
+
+    def is_yanked(self, pk: tuple, key) -> bool:
+        return (pk[0], pk[1], key) in self.yanked
+
+    # ---- freezes -----------------------------------------------------------------------
+
+    def is_frozen(self, deployment_id: str, day: int) -> bool:
+        for start, until in self.freezes.get(deployment_id, ()):
+            if start <= day <= until:
+                return True
+        return False
+
+    def eligible_day(self, dep: Deployment, day: int) -> bool:
+        """Whether a plan on `day` may upgrade `dep`: in its windows and not frozen."""
+        return day % 7 in dep.window_set and not self.is_frozen(dep.deployment_id, day)
+
+    # ---- advisories, scans -------------------------------------------------------------
 
     def _add_advisory(self, raw: dict) -> None:
-        adv = Advisory(raw["advisory_id"], raw["package"], raw["ranges"], raw["severity"],
-                       raw["likelihood"], raw["published_day"], raw.get("exploited_day"))
+        adv = Advisory(raw["advisory_id"], (raw["ecosystem"], raw["package"]), raw["ranges"],
+                       raw["severity"], raw["likelihood"], raw["published_day"],
+                       raw.get("exploited_day"))
         self.advisories[adv.advisory_id] = adv
-        self.adv_by_pkg.setdefault(adv.package, []).append(adv.advisory_id)
-        self._coverage.pop(adv.package, None)
+        self.adv_by_pkg.setdefault(adv.pk, []).append(adv.advisory_id)
+        self._coverage.pop(adv.pk, None)
         for dep in self.deps.values():
-            version = dep.packages.get(adv.package)
-            if version is not None and adv.covers(parse_version(version)):
+            version = dep.packages.get(adv.pk)
+            if version is not None and adv.covers(sort_key(adv.pk[0], version)):
                 self.exposures.setdefault(dep.deployment_id, {})[adv.advisory_id] = Exposure(
-                    adv.package, version, adv.published_day,
+                    adv.pk, version, adv.published_day,
                     adv.published_day + fix_days(adv.severity))
 
     def _scan(self, dep_id: str, day: int, packages: list) -> None:
         dep = self.deps[dep_id]
-        dep.packages = {p: v for p, v in packages}
+        dep.packages = dict(packages)
         dep.last_scan_day = day
-        holding: dict[str, tuple[str, str]] = {}
-        for package, version in dep.packages.items():
-            triple = parse_version(version)
-            for adv_id in self.adv_by_pkg.get(package, ()):
-                if self.advisories[adv_id].covers(triple):
-                    holding[adv_id] = (package, version)
+        holding: dict[str, tuple[tuple, str]] = {}
+        for pk, version in dep.packages.items():
+            key = sort_key(pk[0], version)
+            for adv_id in self.adv_by_pkg.get(pk, ()):
+                if self.advisories[adv_id].covers(key):
+                    holding[adv_id] = (pk, version)
         current = self.exposures.setdefault(dep_id, {})
         for adv_id in [a for a in current if a not in holding]:
             del current[adv_id]
-        for adv_id, (package, version) in holding.items():
+        for adv_id, (pk, version) in holding.items():
             found = current.get(adv_id)
             if found is not None:
                 found.version = version
             else:
-                current[adv_id] = Exposure(package, version, day,
+                current[adv_id] = Exposure(pk, version, day,
                                            day + fix_days(self.advisories[adv_id].severity))
         if not current:
             del self.exposures[dep_id]
 
     # ---- queries -----------------------------------------------------------------------
 
-    def coverage(self, package: str) -> Coverage | None:
-        """Per released version of `package`, the ids of the advisories covering it."""
-        hit = self._coverage.get(package)
+    def coverage(self, pk: tuple) -> Coverage | None:
+        """Per released version of `pk`, the ids of the advisories covering it."""
+        hit = self._coverage.get(pk)
         if hit is not None:
             return hit
-        triples = self.release_triples.get(package)
-        if not triples:
+        keys = self.rel_keys.get(pk)
+        if not keys:
             return None
-        advs = [self.advisories[a] for a in self.adv_by_pkg.get(package, ())]
-        covering = [frozenset(a.advisory_id for a in advs if a.covers(t)) for t in triples]
-        hit = Coverage(triples, self.releases[package], covering)
-        self._coverage[package] = hit
+        advs = [self.advisories[a] for a in self.adv_by_pkg.get(pk, ())]
+        covering = [frozenset(a.advisory_id for a in advs if a.covers(k)) for k in keys]
+        hit = Coverage(keys, self.rel_texts[pk], covering)
+        self._coverage[pk] = hit
         return hit
 
-    def exposure_rows(self, team_id: str | None, deployment_id: str | None) -> list[tuple]:
+    def exposure_rows(self, team_id: str | None, deployment_id: str | None,
+                      eco: str | None = None) -> list[tuple]:
         """Sorted (deployment_id, advisory_id) keys visible to the caller."""
         if deployment_id is not None:
             deps = [deployment_id] if deployment_id in self.exposures else []
         else:
             deps = sorted(d for d in self.exposures
                           if team_id is None or self.deps[d].team_id == team_id)
-        return [(d, a) for d in deps for a in sorted(self.exposures[d])]
+        if eco is None:
+            return [(d, a) for d in deps for a in sorted(self.exposures[d])]
+        return [(d, a) for d in deps for a in sorted(self.exposures[d])
+                if self.exposures[d][a].pk[0] == eco]
 
     def exposure_json(self, deployment_id: str, advisory_id: str) -> dict:
         e = self.exposures[deployment_id][advisory_id]
         adv = self.advisories[advisory_id]
         return {"deployment_id": deployment_id, "advisory_id": advisory_id,
-                "package": e.package, "version": e.version, "opened_day": e.opened_day,
-                "fix_by": e.fix_by, "exploited": adv.exploited_day is not None,
+                "ecosystem": e.pk[0], "package": e.pk[1], "version": e.version,
+                "opened_day": e.opened_day, "fix_by": e.fix_by,
+                "exploited": adv.exploited_day is not None,
                 "overdue": self.highest_day > e.fix_by}
 
     def summary(self) -> dict:
@@ -288,37 +339,50 @@ class State:  # pylint: disable=too-many-instance-attributes
             "callers": dict(self.callers),
             "held": sorted(self.held),
             "teams": list(self.teams),
-            "deployments": [{**d.to_json(), "packages": dict(d.packages)}
+            "deployments": [{"deployment_id": d.deployment_id, "team_id": d.team_id,
+                             "criticality": d.criticality, "windows": list(d.windows),
+                             "last_scan_day": d.last_scan_day,
+                             "packages": [[e, p, v] for (e, p), v in d.packages.items()]}
                             for d in self.deps.values()],
-            "releases": {p: list(v) for p, v in self.releases.items()},
+            "releases": [[e, p, list(texts)] for (e, p), texts in self.rel_texts.items()],
             "advisories": [a.to_json() for a in self.advisories.values()],
-            "exposures": [[d, a, e.package, e.version, e.opened_day, e.fix_by]
-                          for d, items in self.exposures.items() for a, e in items.items()],
+            "exposures": [[d, a, x.pk[0], x.pk[1], x.version, x.opened_day, x.fix_by]
+                          for d, items in self.exposures.items() for a, x in items.items()],
             "plans": [self.plans[k] for k in sorted(self.plans)],
             "highest_day": self.highest_day,
             "idempotency": [[c, k, *v] for (c, k), v in self.idem.items()],
+            "yanks": [list(y) for y in self.yank_list],
+            "freezes": [[d, a, b] for d, spans in self.freezes.items() for a, b in spans],
         }
         return {"format": FORMAT, "version": FORMAT_VERSION, "state": body,
                 "checksum": checksum(body)}
 
     @classmethod
     def from_doc(cls, doc: Any) -> "State":
-        """Rebuild a state from a document this service produced; ValueError otherwise."""
+        """Rebuild a state from a document of this service or of the stage-1 service;
+        ValueError for anything else."""
         try:
             return cls._from_doc(doc)
         except (KeyError, TypeError, AttributeError, IndexError, ValueError,
-                RecursionError) as exc:
+                RecursionError, val.Invalid) as exc:
             raise ValueError(f"not a state document: {type(exc).__name__}") from None
 
     @classmethod
-    def _from_doc(cls, doc: Any) -> "State":  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+    def _from_doc(cls, doc: Any) -> "State":
         if not isinstance(doc, dict) or set(doc) != {"format", "version", "state", "checksum"}:
             raise ValueError("shape")
-        if doc["format"] != FORMAT or doc["version"] != FORMAT_VERSION:
-            raise ValueError("marker")
         body = doc["state"]
+        if doc["format"] != FORMAT or type(doc["version"]) is not int \
+                or doc["version"] not in (STAGE1_VERSION, FORMAT_VERSION):
+            raise ValueError("marker")
         if not isinstance(body, dict) or doc["checksum"] != checksum(body):
             raise ValueError("checksum")
+        if doc["version"] == STAGE1_VERSION:
+            body = _stage1_to_current(body)
+        return cls._load(body)
+
+    @classmethod
+    def _load(cls, body: dict) -> "State":  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
         s = cls()
         if not isinstance(body["callers"], dict) or not isinstance(body["held"], list):
             raise ValueError("tokens")
@@ -343,30 +407,37 @@ class State:  # pylint: disable=too-many-instance-attributes
             if not is_ident(dep.deployment_id) or dep.team_id not in s.team_set \
                     or type(dep.criticality) is not int or not isinstance(d["windows"], list):
                 raise ValueError("deployment")
-            dep.packages = dict(d["packages"]) if isinstance(d["packages"], dict) else {}
-            if not isinstance(d["packages"], dict):
+            if not isinstance(d["packages"], list):
                 raise ValueError("deployment packages")
-            for p, v in dep.packages.items():
-                if not is_package(p) or parse_version(v) is None:
+            for e, p, v in d["packages"]:
+                if e not in ECOSYSTEMS or not is_package(p) or sort_key(e, v) is None:
                     raise ValueError("deployment packages")
+                dep.packages[(e, p)] = v
             dep.last_scan_day = d["last_scan_day"]
+            if dep.last_scan_day is not None and type(dep.last_scan_day) is not int:
+                raise ValueError("deployment scan day")
             s.deps[dep.deployment_id] = dep
-        for package, versions in body["releases"].items():
-            if not is_package(package) or not isinstance(versions, list):
+        for e, p, texts in body["releases"]:
+            if e not in ECOSYSTEMS or not is_package(p) or not isinstance(texts, list):
                 raise ValueError("releases")
-            for v in versions:
-                if parse_version(v) is None:
+            for text in texts:
+                if sort_key(e, text) is None:
                     raise ValueError("releases")
-                s._add_release(package, v)
+                s._add_release((e, p), text)
         for a in body["advisories"]:
-            adv = Advisory(a["advisory_id"], a["package"], a["ranges"], a["severity"],
+            eco = val.ecosystem_name(a["ecosystem"])
+            val.ident(a["advisory_id"], "advisory_id")
+            val.package(a["package"])
+            val.ranges(a["ranges"], eco)
+            adv = Advisory(a["advisory_id"], (eco, a["package"]), a["ranges"], a["severity"],
                            a["likelihood"], a["published_day"], a["exploited_day"])
             s.advisories[adv.advisory_id] = adv
-            s.adv_by_pkg.setdefault(adv.package, []).append(adv.advisory_id)
-        for dep_id, adv_id, package, version, opened, due in body["exposures"]:
-            if dep_id not in s.deps or adv_id not in s.advisories:
+            s.adv_by_pkg.setdefault(adv.pk, []).append(adv.advisory_id)
+        for dep_id, adv_id, e, p, version, opened, due in body["exposures"]:
+            if dep_id not in s.deps or adv_id not in s.advisories or e not in ECOSYSTEMS \
+                    or sort_key(e, version) is None:
                 raise ValueError("exposure")
-            s.exposures.setdefault(dep_id, {})[adv_id] = Exposure(package, version, opened, due)
+            s.exposures.setdefault(dep_id, {})[adv_id] = Exposure((e, p), version, opened, due)
         for plan in body["plans"]:
             s.plans[plan["day"]] = plan
         s.highest_day = body["highest_day"]
@@ -377,4 +448,34 @@ class State:  # pylint: disable=too-many-instance-attributes
             if not isinstance(caller, str) or not isinstance(key, str):
                 raise ValueError("idempotency")
             s.idem[(caller, key)] = (path, canon, status, response)
+        for e, p, text in body["yanks"]:
+            if e not in ECOSYSTEMS or s.release_text((e, p), text) is None:
+                raise ValueError("yanks")
+            s._yank(e, p, text)
+        for dep_id, start, until in body["freezes"]:
+            if dep_id not in s.deps or type(start) is not int or type(until) is not int:
+                raise ValueError("freezes")
+            s.freezes.setdefault(dep_id, []).append((start, until))
         return s
+
+
+def _stage1_to_current(body: dict) -> dict:
+    """The stage-1 state body as a current one: every package is `plain`, no yanks, no
+    freezes. Responses and idempotency records carry over untouched."""
+    if not isinstance(body["releases"], dict):
+        raise ValueError("releases")
+    deployments = []
+    for d in body["deployments"]:
+        if not isinstance(d["packages"], dict):
+            raise ValueError("deployment packages")
+        deployments.append({**d, "packages": [[DEFAULT, p, v] for p, v in d["packages"].items()]})
+    return {
+        "callers": body["callers"], "held": body["held"], "teams": body["teams"],
+        "deployments": deployments,
+        "releases": [[DEFAULT, p, versions] for p, versions in body["releases"].items()],
+        "advisories": [{**a, "ecosystem": DEFAULT} for a in body["advisories"]],
+        "exposures": [[d, a, DEFAULT, p, v, opened, due]
+                      for d, a, p, v, opened, due in body["exposures"]],
+        "plans": body["plans"], "highest_day": body["highest_day"],
+        "idempotency": body["idempotency"], "yanks": [], "freezes": [],
+    }

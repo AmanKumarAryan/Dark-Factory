@@ -16,7 +16,9 @@ import validation as v
 from model import FORMAT, State, canonical, fix_days
 from planner import make_plan
 from store import Store
-from versions import is_ident, parse_version
+from dashboard import asset
+from ecosystems import sort_key
+from versions import is_ident
 
 
 class ApiError(Exception):
@@ -94,17 +96,24 @@ class Service:
             route("GET", r"/exposures", ("team", "ops"), self._exposures),
             route("GET", r"/summary", ("ops",), self._summary),
             route("POST", r"/plans", ("ops",), self._plans, keyed=True),
+            route("POST", r"/yanks", ("feed",), self._yanks, keyed=True),
+            route("POST", r"/freezes", ("team", "ops"), self._freezes, keyed=True),
         ]
 
-    def handle(self, req: Request) -> tuple[int, bytes]:
+    def handle(self, req: Request) -> tuple[int, bytes, dict | None]:
+        """(status, body, extra headers). Extra headers are set only for dashboard assets."""
         try:
-            return self._handle(req)
+            page = asset(req.method, req.path)
+            if page is not None:
+                return page
+            status, body = self._handle(req)
+            return status, body, None
         except ApiError as exc:
-            return exc.status, dump(error_body(exc.code, exc.message))
+            return exc.status, dump(error_body(exc.code, exc.message)), None
         except v.Invalid as exc:
-            return 422, dump(error_body("validation_failed", str(exc)))
+            return 422, dump(error_body("validation_failed", str(exc))), None
         except Exception:  # noqa: BLE001 - a request must never take the server down
-            return 500, dump(error_body("internal_error", "internal error"))
+            return 500, dump(error_body("internal_error", "internal error")), None
 
     def _handle(self, req: Request) -> tuple[int, bytes]:
         matched = None
@@ -228,13 +237,16 @@ class Service:
             if len(parts) != 2 or not is_ident(parts[0]) or not is_ident(parts[1]):
                 raise v.Invalid("after must be <deployment_id>/<advisory_id>")
             after = (parts[0], parts[1])
+        eco = None
+        if "ecosystem" in params:
+            eco = v.ecosystem_name(params["ecosystem"])
         only = params.get("deployment_id")
         state = self.state
         if only is not None:
             dep = state.deps.get(only)
             if dep is None or (ctx.kind == "team" and dep.team_id != ctx.team_id):
                 raise ApiError(404, "not_found", "unknown deployment")
-        keys = state.exposure_rows(ctx.team_id if ctx.kind == "team" else None, only)
+        keys = state.exposure_rows(ctx.team_id if ctx.kind == "team" else None, only, eco)
         if after is not None:
             import bisect
             keys = keys[bisect.bisect_right(keys, after):]
@@ -274,16 +286,19 @@ class Service:
         if check:
             return None
         if parse:
-            data = v.fields(v.parse_json(ctx.req.body), ("package", "version", "day"))
+            data = v.fields(v.parse_json(ctx.req.body), ("package", "version", "day"),
+                            ("ecosystem",))
+            eco = v.ecosystem(data)
             v.package(data["package"])
-            v.version(data["version"])
+            v.version(data["version"], eco)
             v.day(data["day"])
             return data
-        if self.state.has_release(run["package"], run["version"]):
+        pk = (run.get("ecosystem", "plain"), run["package"])
+        if self.state.has_release(pk, run["version"]):
             raise ApiError(409, "already_released", "release exists")
-        return Outcome(201, {"release": {"package": run["package"], "version": run["version"],
-                                         "day": run["day"]}},
-                       [["release", run["package"], run["version"]]])
+        return Outcome(201, {"release": {"ecosystem": pk[0], "package": pk[1],
+                                         "version": run["version"], "day": run["day"]}},
+                       [["release", pk[0], pk[1], run["version"]]])
 
     def _advisories(self, ctx: "Context", check=False, parse=False, run=None):
         if check:
@@ -291,18 +306,19 @@ class Service:
         if parse:
             data = v.fields(v.parse_json(ctx.req.body),
                             ("advisory_id", "package", "ranges", "severity", "likelihood",
-                             "day"))
+                             "day"), ("ecosystem",))
+            eco = v.ecosystem(data)
             v.ident(data["advisory_id"], "advisory_id")
             v.package(data["package"])
-            v.ranges(data["ranges"])
+            v.ranges(data["ranges"], eco)
             v.integer(data["severity"], "severity", 0, 100)
             v.integer(data["likelihood"], "likelihood", 0, 1000)
             v.day(data["day"])
             return data
         if run["advisory_id"] in self.state.advisories:
             raise ApiError(409, "already_exists", "advisory exists")
-        adv = {"advisory_id": run["advisory_id"], "package": run["package"],
-               "ranges": run["ranges"], "severity": run["severity"],
+        adv = {"advisory_id": run["advisory_id"], "ecosystem": run.get("ecosystem", "plain"),
+               "package": run["package"], "ranges": run["ranges"], "severity": run["severity"],
                "likelihood": run["likelihood"], "published_day": run["day"],
                "exploited_day": None}
         return Outcome(201, {"advisory": adv}, [["advisory", adv]])
@@ -335,21 +351,24 @@ class Service:
                 raise v.Invalid("packages must be a list")
             seen = set()
             for item in data["packages"]:
-                item = v.fields(item, ("package", "version"))
+                item = v.fields(item, ("package", "version"), ("ecosystem",))
+                eco = v.ecosystem(item)
                 v.package(item["package"])
-                v.version(item["version"])
-                if item["package"] in seen:
+                v.version(item["version"], eco)
+                if (eco, item["package"]) in seen:
                     raise v.Invalid("package listed twice")
-                seen.add(item["package"])
+                seen.add((eco, item["package"]))
             return data
         state = self.state
-        for item in run["packages"]:
-            if not state.has_release(item["package"], item["version"]):
+        packages = sorted([i.get("ecosystem", "plain"), i["package"], i["version"]]
+                          for i in run["packages"])
+        for eco, package, version in packages:
+            if not state.has_release((eco, package), version):
                 raise ApiError(409, "unknown_release", "package or version not released")
         dep = state.deps[ctx.args[0]]
-        packages = sorted([i["package"], i["version"]] for i in run["packages"])
         shown = dep.to_json()
-        shown["packages"] = [{"package": p, "version": ver} for p, ver in packages]
+        shown["packages"] = [{"ecosystem": e, "package": p, "version": ver}
+                             for e, p, ver in packages]
         shown["last_scan_day"] = run["day"]
         return Outcome(200, {"deployment": shown}, [["scan", dep.deployment_id, run["day"],
                                                      packages]])
@@ -390,6 +409,45 @@ class Service:
         plan = {"day": run["day"], "slots": run["slots"],
                 "upgrades": make_plan(self.state, run["day"], run["slots"])}
         return Outcome(201, {"plan": plan}, [["plan", run["day"], plan]])
+
+    def _yanks(self, ctx: "Context", check=False, parse=False, run=None):
+        if check:
+            return None
+        if parse:
+            data = v.fields(v.parse_json(ctx.req.body), ("package", "version", "day"),
+                            ("ecosystem",))
+            eco = v.ecosystem(data)
+            v.package(data["package"])
+            v.version(data["version"], eco)
+            v.day(data["day"])
+            return data
+        state = self.state
+        pk = (run.get("ecosystem", "plain"), run["package"])
+        text = state.release_text(pk, run["version"])
+        if text is None:
+            raise ApiError(409, "unknown_release", "no such release")
+        if state.is_yanked(pk, sort_key(pk[0], text)):
+            raise ApiError(409, "already_yanked", "release already yanked")
+        return Outcome(200, {"yank": {"ecosystem": pk[0], "package": pk[1], "version": text,
+                                      "day": run["day"]}},
+                       [["yank", pk[0], pk[1], text]])
+
+    def _freezes(self, ctx: "Context", check=False, parse=False, run=None):
+        if check:
+            return None
+        if parse:
+            data = v.fields(v.parse_json(ctx.req.body), ("deployment_id", "from", "until", "day"))
+            v.ident(data["deployment_id"], "deployment_id")
+            v.day(data["day"])
+            v.integer(data["from"], "from", data["day"])
+            v.integer(data["until"], "until", data["from"])
+            return data
+        dep = self.state.deps.get(run["deployment_id"])
+        if dep is None or (ctx.kind == "team" and dep.team_id != ctx.team_id):
+            raise ApiError(404, "not_found", "unknown deployment")
+        return Outcome(201, {"freeze": {"deployment_id": dep.deployment_id, "from": run["from"],
+                                        "until": run["until"], "day": run["day"]}},
+                       [["freeze", dep.deployment_id, run["from"], run["until"]]])
 
 
 class Context:
