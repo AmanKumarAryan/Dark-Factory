@@ -1,0 +1,8 @@
+# Test runner & HTTP test/fuzz client
+pytest
+httpx
+
+# Minimal ASGI service runtime & validation
+fastapi
+uvicorn
+pydantic
