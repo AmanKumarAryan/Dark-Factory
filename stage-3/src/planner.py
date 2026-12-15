@@ -1,10 +1,11 @@
 """Daily patch planner.
 
 Hard rules (service contract, every plan): only deployments in a window on the day and not
-frozen on it, only packages they run, only released, non-yanked and strictly newer targets that
-close at least one open exposure, at most one upgrade per (deployment, ecosystem, package), at
-most `slots` slots (a `plain` upgrade takes one, all upgrades of one other package to one
-version share one), and no slot left idle while a closing upgrade exists.
+frozen on it, only packages they run, only released, non-yanked and strictly newer targets, at
+most one upgrade per (deployment, ecosystem, package), requirements that hold once a
+deployment's upgrades are carried out together (R3), at most `slots` slots (a `plain` upgrade
+takes one, all upgrades of one other package to one version share one), and no slot left idle
+while a set of upgrades of one deployment that closes an exposure fits (R4).
 
 Quality (not a rule): the quarter's loss is the sum of daily weights of the exposures left open.
 
@@ -12,13 +13,17 @@ Quality (not a rule): the quarter's loss is the sum of daily weights of the expo
   free day (windows minus freezes) plus a queue allowance that grows with how oversubscribed the
   day is. The projection prices the x5 overdue cliff on every day past `fix_by` and the expected
   x10 exploitation factor of an advisory not yet flagged (from its likelihood).
-* Target. Per (deployment, package) every newer, closing, non-yanked release is scored by the
-  weight it clears net of the advisories it would newly fall inside. Ties go to the newest.
-* Shared slots. All upgrades of one non-plain package to one version cost a single slot, so
-  such a group is ranked by the weight it clears over every deployment that can take it per slot
-  it adds. Deployments join a group already paid for at no cost, also when they would
-  otherwise have chosen another version. Selection is a lazy greedy over marginal gain
-  (marginal gains only fall as members are placed).
+* Bundles. Closing an exposure may need companion upgrades that keep requirements holding. A
+  bundle is a set of moves of one deployment that satisfies R3 and contains a closing move; its
+  value is the sum over its moves of the weight cleared net of the advisories newly entered.
+  For each closing target a small search over the releases that exist (what the clients accept)
+  yields its bundles.
+* Shared slots. A bundle costs the slot groups it adds to the plan. Bundles with equal groups
+  are ranked together by their value over every deployment that can take them per new slot, and
+  deployments join groups already paid for at no cost (free riders). Selection is a lazy
+  greedy over value per new slot.
+* Closure (R4). While slots remain, closing sets are added (first from the bundles, then by an
+  exact search) until none fits.
 """
 from __future__ import annotations
 
@@ -132,180 +137,458 @@ def _oversubscription(state: State, day: int, slots: int) -> float:
     return max(0.0, demand / slots - 1.0)
 
 
-class _Pair:
-    """One (deployment, package) with open exposures and its closing releases."""
-    __slots__ = ("dep_id", "pk", "options", "chosen", "gain", "best")
+class _Dep:
+    """One eligible deployment during one planning run."""
+    __slots__ = ("dep_id", "state", "crit", "running", "clients", "items", "by_pk", "open_sets",
+                 "horizon", "moves", "gain", "kept", "gains", "newer_cache", "failed")
 
-    def __init__(self, dep_id: str, pk: tuple, options: list):
-        self.dep_id, self.pk, self.options = dep_id, pk, options   # options: [(vidx, gain)]
-        self.chosen: tuple | None = None                            # group key
+    def __init__(self, state: State, dep, items: dict, horizon: float):
+        self.state, self.dep_id, self.crit = state, dep.deployment_id, dep.criticality
+        graph = dep.graph
+        if graph is None:
+            running = {pk: sort_key(pk[0], text) for pk, text in dep.packages.items()}
+            clients: dict = {}
+            for pk, key in running.items():
+                for q, lo, hi in state.requirements_of(pk, key):
+                    if q in running:
+                        clients.setdefault(q, []).append((pk, lo, hi))
+            graph = dep.graph = (running, clients)
+        self.running, self.clients = graph
+        self.items = items
+        self.horizon = horizon
+        by_pk: dict[tuple, list[str]] = {}
+        for adv_id, exposure in items.items():
+            by_pk.setdefault(exposure.pk, []).append(adv_id)
+        self.by_pk = by_pk
+        self.open_sets = {pk: frozenset(ids) for pk, ids in by_pk.items()}
+        self.moves: dict[tuple, int] = {}       # pk -> release index, the plan so far
         self.gain = 0.0
-        self.best = max(options, key=lambda o: (o[1], o[0]))
+        self.kept: dict[tuple, tuple] = {}
+        self.gains: dict[tuple, float] = {}
+        self.newer_cache: dict[tuple, tuple] = {}
+        self.failed: dict[tuple, tuple] = {}
+
+    def newer(self, pk: tuple) -> tuple:
+        """Indices of the non-yanked releases of `pk` newer than the running version."""
+        hit = self.newer_cache.get(pk)
+        if hit is None:
+            keys = self.state.rel_keys.get(pk)
+            key = self.running.get(pk)
+            if not keys or key is None:
+                hit = ()
+            else:
+                yanked = self.state.yanked
+                eco, name = pk
+                hit = tuple(i for i in range(bisect.bisect_right(keys, key), len(keys))
+                            if (eco, name, keys[i]) not in yanked)
+            self.newer_cache[pk] = hit
+        return hit
 
 
-class _Slots:
-    """The groups paid for; each selected group is one slot."""
+def _violation(state: State, dp: _Dep, moves: dict):
+    """The first requirement broken once `moves` are carried out, or None (rule R3).
+    Returns (holder, required package, low key, high key, holder moved)."""
+    running, clients = dp.running, dp.clients
+    rel_keys, rel_reqs = state.rel_keys, state.rel_reqs
+    for pk, i in moves.items():
+        for q, lo, hi in rel_reqs[pk][i]:
+            j = moves.get(q)
+            kq = rel_keys[q][j] if j is not None else running.get(q)
+            if kq is None or (lo is not None and kq < lo) or (hi is not None and kq >= hi):
+                return pk, q, lo, hi, True
+        found = clients.get(pk)
+        if found:
+            kp = rel_keys[pk][i]
+            for x, lo, hi in found:
+                if x not in moves and ((lo is not None and kp < lo)
+                                       or (hi is not None and kp >= hi)):
+                    return x, pk, lo, hi, False
+    return None
 
-    def __init__(self, slots: int):
-        self.slots = slots
-        self.selected: set = set()
-        self.count: dict[tuple, int] = {}     # members placed in each group
-        self.freed: list = []
+
+def _accepts(state: State, dp: _Dep, moves: dict, pk: tuple, i: int) -> bool:
+    """Whether release `i` of `pk` finds its own requirements holding next to `moves`."""
+    for q, lo, hi in state.rel_reqs[pk][i]:
+        j = moves.get(q)
+        kq = state.rel_keys[q][j] if j is not None else dp.running.get(q)
+        if kq is None or (lo is not None and kq < lo) or (hi is not None and kq >= hi):
+            return False
+    return True
+
+
+def _repairs(state: State, dp: _Dep, moves: dict, found, exact: bool) -> list[tuple]:
+    """Moves that may mend the broken requirement `found`; each package moves at most once."""
+    holder, q, lo, hi, holder_moved = found
+    out: list[tuple] = []
+    if holder_moved:
+        if q in moves or q not in dp.running:
+            return out
+        keys = state.rel_keys[q]
+        for j in dp.newer(q):
+            k = keys[j]
+            if (lo is None or k >= lo) and (hi is None or k < hi):
+                out.append((q, j))
+    else:
+        for j in dp.newer(holder):
+            if exact or _accepts(state, dp, moves, holder, j):
+                out.append((holder, j))
+    if not exact and len(out) > 2:
+        out = [out[0], out[-1]]
+    return out
+
+
+def _solve(state: State, dp: _Dep, base: dict, start: tuple, exact: bool, fits, want: int,
+           cap: int):
+    """Move sets reaching R3 from `base` plus the move `start`, each package moved once.
+    Returns (solutions, pruned by `fits`, gave up at `cap` nodes)."""
+    found: list[dict] = []
+    seen: set = set()
+    flags = [0, False, False]            # nodes, pruned, capped
+
+    def visit(moves: dict) -> None:
+        if len(found) >= want or flags[2]:
+            return
+        signature = frozenset(moves.items())
+        if signature in seen:
+            return
+        seen.add(signature)
+        flags[0] += 1
+        if flags[0] > cap:
+            flags[2] = True
+            return
+        if fits is not None and not fits(moves):
+            flags[1] = True
+            return
+        broken = _violation(state, dp, moves)
+        if broken is None:
+            found.append(moves)
+            return
+        for pk, j in _repairs(state, dp, moves, broken, exact):
+            visit({**moves, pk: j})
+
+    root = dict(base)
+    root[start[0]] = start[1]
+    visit(root)
+    return found, flags[1], flags[2]
+
+
+class _Bundle:
+    __slots__ = ("dp", "moves", "groups", "gain", "kid")
+
+    def __init__(self, dp: _Dep, moves: tuple, groups: frozenset, gain: float):
+        self.dp, self.moves, self.groups, self.gain, self.kid = dp, moves, groups, gain, 0
+
+
+class _Planner:  # pylint: disable=too-many-instance-attributes
+    def __init__(self, state: State, day: int, slots: int):
+        self.state, self.day, self.slots = state, day, slots
+        self.projector = _Projector(state, day)
+        self.allowance = min(QUEUE_DAYS_CAP, QUEUE_DAYS_PER_OVERSUBSCRIPTION
+                             * _oversubscription(state, day, slots))
+        self.deps: list[_Dep] = []
+        self.taken: set = set()                   # slot groups paid for
+        self.bundles: list[_Bundle] = []
+        self.marks: set = set()
+        self.members: dict[frozenset, list[_Bundle]] = {}
+
+    # ---- set-up --------------------------------------------------------------------------
+
+    def collect(self) -> None:
+        state = self.state
+        for dep_id in sorted(state.exposures):
+            dep = state.deps[dep_id]
+            if not state.eligible_day(dep, self.day):
+                continue
+            horizon = next_gap(state, dep, self.day) + self.allowance
+            self.deps.append(_Dep(state, dep, state.exposures[dep_id], horizon))
+
+    @staticmethod
+    def group(dp: _Dep, pk: tuple, i: int) -> tuple:
+        if pk[0] == DEFAULT:
+            return ("p", dp.dep_id, pk, i)
+        return ("s", pk, i)
+
+    def _kept(self, dp: _Dep, pk: tuple) -> tuple:
+        hit = dp.kept.get(pk)
+        if hit is None:
+            values = {a: self.projector.value(a, dp.crit, dp.items[a].fix_by, dp.horizon)
+                      for a in dp.by_pk.get(pk, ())}
+            hit = dp.kept[pk] = (values, sum(values.values()))
+        return hit
+
+    def move_gain(self, dp: _Dep, pk: tuple, i: int) -> float:
+        """Weight cleared by moving `pk` to release `i`, net of the advisories it enters."""
+        hit = dp.gains.get((pk, i))
+        if hit is not None:
+            return hit
+        state = self.state
+        covering = state.coverage(pk).covering[i]
+        values, total = self._kept(dp, pk)
+        gain = total
+        for adv_id in covering:
+            cost = values.get(adv_id)
+            if cost is None:
+                adv = state.advisories[adv_id]
+                cost = self.projector.value(adv_id, dp.crit, self.day + fix_days(adv.severity),
+                                            dp.horizon)
+            gain -= cost
+        dp.gains[(pk, i)] = gain
+        return gain
+
+    # ---- bundles -------------------------------------------------------------------------
+
+    def generate(self) -> None:
+        state, slots = self.state, self.slots
+        limit = lambda moves: len(moves) <= slots           # noqa: E731
+        for dp in self.deps:
+            for pk in sorted(dp.by_pk):
+                cover = state.coverage(pk)
+                if cover is None:
+                    continue
+                open_set = dp.open_sets[pk]
+                options = [(self.move_gain(dp, pk, i), i) for i in dp.newer(pk)
+                           if not open_set <= cover.covering[i]]
+                if not options:
+                    continue
+                plain = pk[0] == DEFAULT
+                if plain:
+                    options.sort(key=lambda o: (-o[0], -o[1]))
+                made = 0
+                for _, i in options:
+                    for moves in self._move_sets(dp, pk, i, limit):
+                        self._add_bundle(dp, moves)
+                        made += 1
+                    if plain and made >= 3:
+                        break
+        for kid, key in enumerate(self.members):
+            for b in self.members[key]:
+                b.kid = kid
+
+    def _move_sets(self, dp: _Dep, pk: tuple, i: int, limit) -> list[dict]:
+        first = {pk: i}
+        if _violation(self.state, dp, first) is None:
+            return [first]
+        found, _, _ = _solve(self.state, dp, {}, (pk, i), False, limit, 3, 80)
+        return found
+
+    def _add_bundle(self, dp: _Dep, moves: dict) -> None:
+        ordered = tuple(sorted(moves.items()))
+        groups = frozenset(self.group(dp, pk, i) for pk, i in ordered)
+        gain = sum(self.move_gain(dp, pk, i) for pk, i in ordered)
+        bundle = _Bundle(dp, ordered, groups, gain)
+        mark = (dp.dep_id, ordered)
+        if mark in self.marks:
+            return
+        self.marks.add(mark)
+        self.members.setdefault(groups, []).append(bundle)
+        self.bundles.append(bundle)
+
+    # ---- placing -------------------------------------------------------------------------
+
+    def added(self, b: _Bundle, positive: bool):
+        """(new moves, gain) of placing `b` next to what its deployment already has, or None."""
+        dp = b.dp
+        if not dp.moves:
+            if positive and b.gain <= 0.0:
+                return None
+            return b.moves, b.gain
+        new = []
+        for pk, i in b.moves:
+            current = dp.moves.get(pk)
+            if current is None:
+                new.append((pk, i))
+            elif current != i:
+                return None
+        if not new:
+            return None
+        union = {**dp.moves, **dict(new)}
+        if _violation(self.state, dp, union) is not None:
+            return None
+        gain = sum(self.move_gain(dp, pk, i) for pk, i in new)
+        if positive and gain <= 0.0:
+            return None
+        return new, gain
+
+    def try_place(self, b: _Bundle, positive: bool = True) -> bool:
+        found = self.added(b, positive)
+        if found is None:
+            return False
+        new, gain = found
+        dp = b.dp
+        fresh = {self.group(dp, pk, i) for pk, i in new} - self.taken
+        if len(self.taken) + len(fresh) > self.slots:
+            return False
+        for pk, i in new:
+            dp.moves[pk] = i
+        dp.gain += gain
+        self.taken |= fresh
+        return True
+
+    # ---- selection -----------------------------------------------------------------------
+
+    def select(self) -> None:
+        members, taken, slots = self.members, self.taken, self.slots
+        by_group: dict[tuple, list[frozenset]] = {}
+        for key in members:
+            for g in key:
+                by_group.setdefault(g, []).append(key)
+
+        def priority(key: frozenset) -> float:
+            cost = len(key - taken)
+            if cost == 0 or cost > slots - len(taken):
+                return 0.0
+            total = 0.0
+            for b in members[key]:
+                found = self.added(b, True)
+                if found is not None:
+                    total += found[1]
+            return total / cost
+
+        heap = []
+        for key in members:
+            p = priority(key)
+            if p > 0.0:
+                heap.append((-p, members[key][0].kid, key))
+        heapq.heapify(heap)
+        while heap and len(taken) < slots:
+            neg, kid, key = heapq.heappop(heap)
+            if not key - taken:
+                continue
+            p = priority(key)
+            if p <= 0.0:
+                continue
+            if heap and -p > heap[0][0]:
+                heapq.heappush(heap, (-p, kid, key))
+                continue
+            before = set(taken)
+            for b in members[key]:
+                self.try_place(b)
+            grown = taken - before
+            if not grown:
+                continue
+            touched = {k for g in grown for k in by_group[g]}
+            touched.discard(key)
+            for k in touched:
+                q = priority(k)
+                if q > 0.0:
+                    heapq.heappush(heap, (-q, members[k][0].kid, k))
+        self.sweep()
+
+    def sweep(self) -> None:
+        """Free riders: bundles whose slot groups are all paid for join at no cost."""
+        taken = self.taken
+        for key, group in self.members.items():
+            if key <= taken:
+                for b in group:
+                    self.try_place(b)
+
+    # ---- closure (R4) --------------------------------------------------------------------
+
+    def close(self) -> None:
+        slots = self.slots
+        while len(self.taken) < slots:
+            placed = self._close_from_bundles()
+            if len(self.taken) >= slots:
+                break
+            if not self._close_exactly() and not placed:
+                break
+
+    def _close_from_bundles(self) -> bool:
+        placed = False
+        while len(self.taken) < self.slots:
+            scored = []
+            for b in self.bundles:
+                found = self.added(b, False)
+                if found is None:
+                    continue
+                new, gain = found
+                fresh = len({self.group(b.dp, pk, i) for pk, i in new} - self.taken)
+                if len(self.taken) + fresh > self.slots:
+                    continue
+                scored.append((gain / (fresh if fresh else 0.5) if gain > 0.0
+                               else gain * (fresh if fresh else 0.5), -b.kid, id(b), b))
+            if not scored:
+                break
+            scored.sort(key=lambda t: (-t[0], -t[1]))
+            progress = False
+            for _, _, _, b in scored:
+                if len(self.taken) >= self.slots:
+                    break
+                if self.try_place(b, False):
+                    progress = True
+                    placed = True
+            if not progress:
+                break
+        return placed
+
+    def _close_exactly(self) -> bool:
+        """Exact search for closing sets the bounded bundle search missed."""
+        state, slots, taken = self.state, self.slots, self.taken
+        placed = False
+        for dp in self.deps:
+            for pk in sorted(dp.by_pk):
+                if len(taken) >= slots:
+                    return placed
+                if pk in dp.moves:
+                    continue
+                memo = dp.failed.get(pk)
+                if memo is not None and memo[0] == len(dp.moves) and (
+                        not memo[1] or memo[2] == len(taken)):
+                    continue
+                cover = state.coverage(pk)
+                if cover is None:
+                    continue
+                open_set = dp.open_sets[pk]
+                pruned = capped = False
+                hit = None
+                base = dp.moves
+
+                def fits(moves, dp=dp, base=base):
+                    fresh = {self.group(dp, p, i) for p, i in moves.items()
+                             if p not in base} - taken
+                    return len(taken) + len(fresh) <= slots
+
+                for i in dp.newer(pk):
+                    if open_set <= cover.covering[i]:
+                        continue
+                    sols, was_pruned, was_capped = _solve(state, dp, base, (pk, i), True, fits,
+                                                          1, 1500)
+                    pruned |= was_pruned
+                    capped |= was_capped
+                    if sols:
+                        hit = sols[0]
+                        break
+                if hit is None:
+                    dp.failed[pk] = (len(dp.moves), pruned or capped, len(taken))
+                    continue
+                ordered = tuple(sorted((p, i) for p, i in hit.items() if p not in base))
+                extra = _Bundle(dp, ordered, frozenset(self.group(dp, p, i) for p, i in ordered),
+                                sum(self.move_gain(dp, p, i) for p, i in ordered))
+                if self.try_place(extra, False):
+                    placed = True
+        return placed
+
+    # ---- result --------------------------------------------------------------------------
+
+    def upgrades(self) -> list[dict]:
+        out = []
+        for dp in self.deps:
+            for pk, i in dp.moves.items():
+                out.append({"deployment_id": dp.dep_id, "ecosystem": pk[0], "package": pk[1],
+                            "version": self.state.rel_texts[pk][i]})
+        out.sort(key=lambda u: (u["deployment_id"], u["ecosystem"], u["package"]))
+        return out
 
 
 def make_plan(state: State, day: int, slots: int) -> list[dict]:
     """The day's upgrades, ordered by deployment_id, ecosystem, package."""
     if slots <= 0 or not state.exposures:
         return []
-    allowance = min(QUEUE_DAYS_CAP,
-                    QUEUE_DAYS_PER_OVERSUBSCRIPTION * _oversubscription(state, day, slots))
-    pairs = _pairs(state, day, _Projector(state, day), allowance)
-    if not pairs:
+    planner = _Planner(state, day, slots)
+    planner.collect()
+    if not planner.deps:
         return []
-    _select(pairs, slots)
-    upgrades = []
-    for pair in pairs:
-        if pair.chosen is None:
-            continue
-        texts = state.coverage(pair.pk).texts
-        upgrades.append({"deployment_id": pair.dep_id, "ecosystem": pair.pk[0],
-                         "package": pair.pk[1], "version": texts[pair.chosen[-1]]})
-    upgrades.sort(key=lambda u: (u["deployment_id"], u["ecosystem"], u["package"]))
-    return upgrades
-
-
-def _pairs(state: State, day: int, projector: _Projector, allowance: float) -> list[_Pair]:
-    pairs: list[_Pair] = []
-    for dep_id in sorted(state.exposures):
-        dep = state.deps[dep_id]
-        if not state.eligible_day(dep, day):
-            continue
-        items = state.exposures[dep_id]
-        horizon = next_gap(state, dep, day) + allowance
-        by_pk: dict[tuple, list[str]] = {}
-        for adv_id, exposure in items.items():
-            by_pk.setdefault(exposure.pk, []).append(adv_id)
-        for pk in sorted(by_pk):
-            options = _options(state, dep.criticality, items, pk, by_pk[pk], day, horizon,
-                               projector)
-            if options:
-                pairs.append(_Pair(dep_id, pk, options))
-    return pairs
-
-
-def _options(state: State, crit: int, items: dict, pk: tuple, open_ids: list[str], day: int,
-             horizon: float, projector: _Projector) -> list[tuple[int, float]]:
-    """(release index, net gain) of every non-yanked, newer release closing an exposure."""
-    cover = state.coverage(pk)
-    if cover is None:
-        return []
-    running = sort_key(pk[0], items[open_ids[0]].version)
-    start = bisect.bisect_right(cover.keys, running)
-    if start >= len(cover.keys):
-        return []
-    open_set = frozenset(open_ids)
-    kept: dict[str, float] = {}
-    total = 0.0
-    for adv_id in open_ids:
-        kept[adv_id] = projector.value(adv_id, crit, items[adv_id].fix_by, horizon)
-        total += kept[adv_id]
-    fresh: dict[str, float] = {}
-    out: list[tuple[int, float]] = []
-    for i in range(start, len(cover.keys)):
-        covering = cover.covering[i]
-        if open_set <= covering or state.is_yanked(pk, cover.keys[i]):
-            continue
-        gain = total
-        for adv_id in open_set & covering:
-            gain -= kept[adv_id]
-        for adv_id in covering - open_set:
-            cost = fresh.get(adv_id)
-            if cost is None:
-                adv = state.advisories[adv_id]
-                cost = projector.value(adv_id, crit, day + fix_days(adv.severity), horizon)
-                fresh[adv_id] = cost
-            gain -= cost
-        out.append((i, gain))
-    return out
-
-
-def _group_key(pair: _Pair, vidx: int) -> tuple:
-    if pair.pk[0] == DEFAULT:
-        return ("p", pair.dep_id, pair.pk, vidx)
-    return ("s", pair.pk, vidx)
-
-
-def _select(pairs: list[_Pair], slots: int) -> None:
-    """Assign a release to pairs within `slots`; sets `pair.chosen` (group key) and `gain`.
-
-    A group is one slot: a single (deployment, package) for `plain`, or (package, release) for
-    every other ecosystem, shared by any number of deployments."""
-    members: dict[tuple, list[tuple[_Pair, float]]] = {}
-    for pair in pairs:
-        if pair.pk[0] == DEFAULT:
-            vidx, gain = pair.best
-            members[_group_key(pair, vidx)] = [(pair, gain)]
-        else:
-            for vidx, gain in pair.options:
-                members.setdefault(_group_key(pair, vidx), []).append((pair, gain))
-    book = _Slots(slots)
-
-    def improvement(pair: _Pair, gain: float) -> float:
-        if pair.chosen is None:
-            return gain if gain > 0.0 else 0.0
-        return gain - pair.gain if gain > pair.gain else 0.0
-
-    def marginal(key: tuple) -> float:
-        return sum(improvement(p, g) for p, g in members[key])
-
-    def place(key: tuple, pair: _Pair, gain: float) -> None:
-        old = pair.chosen
-        if old is not None:
-            book.count[old] -= 1
-            if book.count[old] == 0:
-                book.selected.discard(old)
-                book.freed.append(old)
-        book.selected.add(key)
-        pair.chosen, pair.gain = key, gain
-        book.count[key] = book.count.get(key, 0) + 1
-
-    heap = [(-m, key) for key, m in ((k, marginal(k)) for k in members) if m > 0.0]
-    heapq.heapify(heap)
-    while heap and len(book.selected) < slots:
-        neg, key = heapq.heappop(heap)
-        if key in book.selected:
-            continue
-        current = -marginal(key)
-        if current >= 0.0:
-            continue
-        if heap and current > heap[0][0]:
-            heapq.heappush(heap, (current, key))
-            continue
-        for pair, gain in members[key]:
-            if improvement(pair, gain) > 0.0:
-                place(key, pair, gain)
-        for old in book.freed:
-            if old in members and old not in book.selected:
-                m = marginal(old)
-                if m > 0.0:
-                    heapq.heappush(heap, (-m, old))
-        book.freed.clear()
-    _fill_idle(pairs, book, place)
-
-
-def _fill_idle(pairs: list[_Pair], book: _Slots, place) -> None:
-    """Rule: with a slot free, no eligible upgrade may be left out. Take the best remaining."""
-    rest = sorted((p for p in pairs if p.chosen is None),
-                  key=lambda p: (-p.best[1], p.dep_id, p.pk))
-    for pair in rest:
-        if pair.chosen is not None:
-            continue
-        if len(book.selected) >= book.slots and not any(
-                _group_key(pair, v) in book.selected for v, _ in pair.options):
-            continue
-        options = sorted(((gain, _group_key(pair, vidx) in book.selected, vidx)
-                          for vidx, gain in pair.options), reverse=True)
-        for gain, free, vidx in options:
-            if free or len(book.selected) < book.slots:
-                place(_group_key(pair, vidx), pair, gain)
-                break
+    planner.generate()
+    planner.select()
+    planner.close()
+    return planner.upgrades()

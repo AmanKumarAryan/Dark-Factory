@@ -13,12 +13,14 @@ import hashlib
 import json
 from typing import Any
 
+import requirements as reqs
 import validation as val
 from ecosystems import DEFAULT, ECOSYSTEMS, sort_key
 from versions import is_ident, is_package
 
 FORMAT = "exposure-service-state"
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
+STAGE2_VERSION = 2
 STAGE1_VERSION = 1
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
 
@@ -32,7 +34,8 @@ def fix_days(severity: int) -> int:
 
 class Deployment:
     __slots__ = ("deployment_id", "team_id", "criticality", "windows", "window_set",
-                 "packages", "last_scan_day")
+                 "packages", "last_scan_day", "chg_days", "chg_log", "scan_days", "scan_log",
+                 "ivs", "graph", "via")
 
     def __init__(self, deployment_id: str, team_id: str, criticality: int, windows: list[int]):
         self.deployment_id = deployment_id
@@ -41,6 +44,14 @@ class Deployment:
         self.set_windows(windows)
         self.packages: dict[tuple, str] = {}       # (ecosystem, name) -> version text
         self.last_scan_day: int | None = None
+        # history behind `as_of`: (effective day, ...) lists, ascending by day
+        self.chg_days = [0]
+        self.chg_log = [(criticality, tuple(windows))]     # (criticality, windows)
+        self.scan_days: list[int] = []
+        self.scan_log: list[tuple] = []                    # (scan day or None, packages)
+        self.ivs: dict[str, list] = {}                     # advisory -> [[opened, fix_by, closed]]
+        self.graph = None                                  # planner cache, reset by a scan
+        self.via = None                                    # via cache, reset by a scan
 
     def set_windows(self, windows: list[int]) -> None:
         self.windows = list(windows)
@@ -88,13 +99,14 @@ class Advisory:
 
 
 class Exposure:
-    __slots__ = ("pk", "version", "opened_day", "fix_by")
+    __slots__ = ("pk", "version", "opened_day", "fix_by", "iv")
 
-    def __init__(self, pk: tuple, version: str, opened_day: int, fix_by: int):
+    def __init__(self, pk: tuple, version: str, opened_day: int, fix_by: int, iv: list):
         self.pk = pk
         self.version = version
         self.opened_day = opened_day
         self.fix_by = fix_by
+        self.iv = iv                                       # [opened, fix_by, closed or None]
 
 
 class Coverage:
@@ -123,6 +135,8 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.deps: dict[str, Deployment] = {}
         self.rel_keys: dict[tuple, list] = {}      # pk -> version keys ascending
         self.rel_texts: dict[tuple, list] = {}     # pk -> release texts, same order
+        self.rel_reqs: dict[tuple, list] = {}      # pk -> ((pk, lo key, hi key), ...), same order
+        self.rel_raw: dict[tuple, list] = {}       # pk -> requires as written, same order
         self.yanked: set[tuple] = set()            # (ecosystem, name, version key)
         self.yank_list: list[tuple] = []           # (ecosystem, name, release text), in order
         self.freezes: dict[str, list] = {}         # deployment -> [(from, until)]
@@ -131,6 +145,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.exposures: dict[str, dict[str, Exposure]] = {}
         self.plans: dict[int, dict] = {}
         self.highest_day = 0
+        self.floor = 0                             # lowest day `as_of` can read
         self.idem: dict[tuple[str, str], tuple] = {}
         self._coverage: dict[tuple, Coverage] = {}
 
@@ -165,7 +180,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         if kind == "day":
             self.highest_day = max(self.highest_day, op[1])
         elif kind == "release":
-            self._add_release((op[1], op[2]), op[3])
+            self._add_release((op[1], op[2]), op[3], op[4] if len(op) > 4 else [])
         elif kind == "advisory":
             self._add_advisory(op[1])
         elif kind == "exploited":
@@ -178,6 +193,8 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 dep.criticality = op[2]
             if op[3] is not None:
                 dep.set_windows(op[3])
+            dep.chg_days.append(op[4] if len(op) > 4 else self.highest_day)
+            dep.chg_log.append((dep.criticality, tuple(dep.windows)))
         elif kind == "token":
             self._set_token(op[1], op[2])
         elif kind == "plan":
@@ -193,14 +210,31 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
 
     # ---- releases and yanks ------------------------------------------------------------
 
-    def _add_release(self, pk: tuple, text: str) -> None:
+    def _add_release(self, pk: tuple, text: str, requires: list) -> None:
         keys = self.rel_keys.setdefault(pk, [])
         texts = self.rel_texts.setdefault(pk, [])
         key = sort_key(pk[0], text)
         at = bisect.bisect_left(keys, key)
+        eco = pk[0]
+        parsed = tuple(((eco, r["package"]),
+                        None if r["range"]["introduced"] is None
+                        else sort_key(eco, r["range"]["introduced"]),
+                        None if r["range"]["fixed"] is None
+                        else sort_key(eco, r["range"]["fixed"])) for r in requires)
         keys.insert(at, key)
         texts.insert(at, text)
+        self.rel_reqs.setdefault(pk, []).insert(at, parsed)
+        self.rel_raw.setdefault(pk, []).insert(at, requires)
         self._coverage.pop(pk, None)
+
+    def requirements_of(self, pk: tuple, key) -> tuple:
+        """The parsed requirements of the release of `pk` that is the version `key`."""
+        keys = self.rel_keys.get(pk)
+        if keys:
+            at = bisect.bisect_left(keys, key)
+            if at < len(keys) and keys[at] == key:
+                return self.rel_reqs[pk][at]
+        return ()
 
     def release_text(self, pk: tuple, text: str) -> str | None:
         """The text as released of the release that is the same version as `text`."""
@@ -247,14 +281,24 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         for dep in self.deps.values():
             version = dep.packages.get(adv.pk)
             if version is not None and adv.covers(sort_key(adv.pk[0], version)):
-                self.exposures.setdefault(dep.deployment_id, {})[adv.advisory_id] = Exposure(
-                    adv.pk, version, adv.published_day,
-                    adv.published_day + fix_days(adv.severity))
+                self.exposures.setdefault(dep.deployment_id, {})[adv.advisory_id] = \
+                    self._open(dep, adv.advisory_id, adv.pk, version, adv.published_day,
+                               adv.published_day + fix_days(adv.severity))
+
+    @staticmethod
+    def _open(dep: Deployment, adv_id: str, pk: tuple, version: str, opened: int,
+              due: int) -> Exposure:
+        iv = [opened, due, None]
+        dep.ivs.setdefault(adv_id, []).append(iv)
+        return Exposure(pk, version, opened, due, iv)
 
     def _scan(self, dep_id: str, day: int, packages: list) -> None:
         dep = self.deps[dep_id]
         dep.packages = dict(packages)
         dep.last_scan_day = day
+        dep.scan_days.append(day)
+        dep.scan_log.append((day, dep.packages))
+        dep.graph = dep.via = None
         holding: dict[str, tuple[tuple, str]] = {}
         for pk, version in dep.packages.items():
             key = sort_key(pk[0], version)
@@ -263,14 +307,15 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                     holding[adv_id] = (pk, version)
         current = self.exposures.setdefault(dep_id, {})
         for adv_id in [a for a in current if a not in holding]:
+            current[adv_id].iv[2] = day
             del current[adv_id]
         for adv_id, (pk, version) in holding.items():
             found = current.get(adv_id)
             if found is not None:
                 found.version = version
             else:
-                current[adv_id] = Exposure(pk, version, day,
-                                           day + fix_days(self.advisories[adv_id].severity))
+                current[adv_id] = self._open(dep, adv_id, pk, version, day,
+                                             day + fix_days(self.advisories[adv_id].severity))
         if not current:
             del self.exposures[dep_id]
 
@@ -306,11 +351,15 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
     def exposure_json(self, deployment_id: str, advisory_id: str) -> dict:
         e = self.exposures[deployment_id][advisory_id]
         adv = self.advisories[advisory_id]
+        dep = self.deps[deployment_id]
+        if dep.via is None:
+            dep.via = reqs.via_names(self, dep.packages)
         return {"deployment_id": deployment_id, "advisory_id": advisory_id,
                 "ecosystem": e.pk[0], "package": e.pk[1], "version": e.version,
                 "opened_day": e.opened_day, "fix_by": e.fix_by,
                 "exploited": adv.exploited_day is not None,
-                "overdue": self.highest_day > e.fix_by}
+                "overdue": self.highest_day > e.fix_by,
+                "via": list(dep.via.get(e.pk, ()))}
 
     def summary(self) -> dict:
         day = self.highest_day
@@ -353,6 +402,21 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             "idempotency": [[c, k, *v] for (c, k), v in self.idem.items()],
             "yanks": [list(y) for y in self.yank_list],
             "freezes": [[d, a, b] for d, spans in self.freezes.items() for a, b in spans],
+            "requires": [[e, p, texts[i], raw[i]]
+                         for (e, p), texts in self.rel_texts.items()
+                         for raw in (self.rel_raw[(e, p)],) for i in range(len(texts)) if raw[i]],
+            "floor": self.floor,
+            "history": {
+                "scans": {d.deployment_id: [[eff, day, [[e, p, v] for (e, p), v in pk.items()]]
+                                            for eff, (day, pk) in zip(d.scan_days, d.scan_log)]
+                          for d in self.deps.values() if d.scan_log},
+                "changes": {d.deployment_id: [[eff, crit, list(win)] for eff, (crit, win)
+                                              in zip(d.chg_days, d.chg_log)]
+                            for d in self.deps.values()},
+                "intervals": [[d.deployment_id, a, iv[0], iv[1], iv[2]]
+                              for d in self.deps.values() for a, ivs in d.ivs.items()
+                              for iv in ivs],
+            },
         }
         return {"format": FORMAT, "version": FORMAT_VERSION, "state": body,
                 "checksum": checksum(body)}
@@ -373,16 +437,16 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             raise ValueError("shape")
         body = doc["state"]
         if doc["format"] != FORMAT or type(doc["version"]) is not int \
-                or doc["version"] not in (STAGE1_VERSION, FORMAT_VERSION):
+                or doc["version"] not in (STAGE1_VERSION, STAGE2_VERSION, FORMAT_VERSION):
             raise ValueError("marker")
         if not isinstance(body, dict) or doc["checksum"] != checksum(body):
             raise ValueError("checksum")
         if doc["version"] == STAGE1_VERSION:
             body = _stage1_to_current(body)
-        return cls._load(body)
+        return cls._load(body, doc["version"] == FORMAT_VERSION)
 
     @classmethod
-    def _load(cls, body: dict) -> "State":  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+    def _load(cls, body: dict, current: bool = False) -> "State":  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
         s = cls()
         if not isinstance(body["callers"], dict) or not isinstance(body["held"], list):
             raise ValueError("tokens")
@@ -417,13 +481,19 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             if dep.last_scan_day is not None and type(dep.last_scan_day) is not int:
                 raise ValueError("deployment scan day")
             s.deps[dep.deployment_id] = dep
+        wanted: dict[tuple, list] = {}
+        if current:
+            for e, p, text, raw in body["requires"]:
+                if e not in ECOSYSTEMS or not is_package(p) or sort_key(e, text) is None:
+                    raise ValueError("requires")
+                wanted[(e, p, sort_key(e, text))] = val.requires(raw, e, p)
         for e, p, texts in body["releases"]:
             if e not in ECOSYSTEMS or not is_package(p) or not isinstance(texts, list):
                 raise ValueError("releases")
             for text in texts:
                 if sort_key(e, text) is None:
                     raise ValueError("releases")
-                s._add_release((e, p), text)
+                s._add_release((e, p), text, wanted.get((e, p, sort_key(e, text)), []))
         for a in body["advisories"]:
             eco = val.ecosystem_name(a["ecosystem"])
             val.ident(a["advisory_id"], "advisory_id")
@@ -433,11 +503,28 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                            a["likelihood"], a["published_day"], a["exploited_day"])
             s.advisories[adv.advisory_id] = adv
             s.adv_by_pkg.setdefault(adv.pk, []).append(adv.advisory_id)
+        if current:
+            s._load_history(body["history"])
+        else:
+            for dep in s.deps.values():
+                if dep.packages or dep.last_scan_day is not None:
+                    dep.scan_days.append(0)
+                    dep.scan_log.append((dep.last_scan_day, dep.packages))
         for dep_id, adv_id, e, p, version, opened, due in body["exposures"]:
             if dep_id not in s.deps or adv_id not in s.advisories or e not in ECOSYSTEMS \
-                    or sort_key(e, version) is None:
+                    or sort_key(e, version) is None or type(opened) is not int \
+                    or type(due) is not int:
                 raise ValueError("exposure")
-            s.exposures.setdefault(dep_id, {})[adv_id] = Exposure((e, p), version, opened, due)
+            dep = s.deps[dep_id]
+            if current:
+                found = [iv for iv in dep.ivs.get(adv_id, ()) if iv[2] is None]
+                if len(found) != 1 or found[0][:2] != [opened, due]:
+                    raise ValueError("exposure history")
+                s.exposures.setdefault(dep_id, {})[adv_id] = Exposure(
+                    (e, p), version, opened, due, found[0])
+            else:
+                s.exposures.setdefault(dep_id, {})[adv_id] = s._open(
+                    dep, adv_id, (e, p), version, opened, due)
         for plan in body["plans"]:
             s.plans[plan["day"]] = plan
         s.highest_day = body["highest_day"]
@@ -456,7 +543,45 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             if dep_id not in s.deps or type(start) is not int or type(until) is not int:
                 raise ValueError("freezes")
             s.freezes.setdefault(dep_id, []).append((start, until))
+        s.floor = body["floor"] if current else s.highest_day
+        if type(s.floor) is not int or not 0 <= s.floor <= s.highest_day:
+            raise ValueError("floor")
         return s
+
+    def _load_history(self, hist: dict) -> None:
+        """The dated scans, changes and exposure intervals of a stage-3 document."""
+        for dep_id, entries in hist["scans"].items():
+            dep = self.deps[dep_id]
+            for eff, day, packages in entries:
+                if type(eff) is not int or (day is not None and type(day) is not int):
+                    raise ValueError("scan history")
+                if dep.scan_days and eff < dep.scan_days[-1]:
+                    raise ValueError("scan history")
+                running = {}
+                for e, p, v in packages:
+                    if e not in ECOSYSTEMS or not is_package(p) or sort_key(e, v) is None:
+                        raise ValueError("scan history")
+                    running[(e, p)] = v
+                dep.scan_days.append(eff)
+                dep.scan_log.append((day, running))
+        for dep_id, entries in hist["changes"].items():
+            dep = self.deps[dep_id]
+            dep.chg_days, dep.chg_log = [], []
+            for eff, crit, windows in entries:
+                if type(eff) is not int or (dep.chg_days and eff < dep.chg_days[-1]):
+                    raise ValueError("change history")
+                val.criticality(crit)
+                val.windows(windows)
+                dep.chg_days.append(eff)
+                dep.chg_log.append((crit, tuple(windows)))
+            if not dep.chg_days:
+                raise ValueError("change history")
+        for dep_id, adv_id, opened, due, closed in hist["intervals"]:
+            if dep_id not in self.deps or adv_id not in self.advisories \
+                    or type(opened) is not int or type(due) is not int \
+                    or (closed is not None and type(closed) is not int):
+                raise ValueError("interval history")
+            self.deps[dep_id].ivs.setdefault(adv_id, []).append([opened, due, closed])
 
 
 def _stage1_to_current(body: dict) -> dict:

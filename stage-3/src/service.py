@@ -5,6 +5,7 @@ one lock, so check, apply, fsync and respond are atomic with respect to other re
 """
 from __future__ import annotations
 
+import bisect
 import json
 import re
 import threading
@@ -12,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 from urllib.parse import parse_qsl, unquote
 
+import history
 import validation as v
 from model import FORMAT, State, canonical, fix_days
 from planner import make_plan
@@ -216,10 +218,27 @@ class Service:
         dep = self.state.deps.get(ctx.args[0])
         if dep is None or (ctx.kind == "team" and dep.team_id != ctx.team_id):
             raise ApiError(404, "not_found", "unknown deployment")
-        return 200, {"deployment": dep.to_json()}
+        day = self._as_of(ctx)
+        if day is None:
+            return 200, {"deployment": dep.to_json()}
+        return 200, {"deployment": history.deployment_at(dep, day)}
 
-    def _summary(self, _ctx) -> tuple[int, Any]:
-        return 200, self.state.summary()
+    def _summary(self, ctx) -> tuple[int, Any]:
+        day = self._as_of(ctx)
+        if day is None:
+            return 200, self.state.summary()
+        return 200, history.PastView(self.state, day).summary()
+
+    def _as_of(self, ctx: "Context", params: dict | None = None) -> int | None:
+        """The validated `as_of` of the request, or None to read the present."""
+        if params is None:
+            params = {}
+            for name, value in parse_qsl(ctx.req.query, keep_blank_values=True):
+                params.setdefault(name, value)
+        if "as_of" not in params:
+            return None
+        day = history.parse_as_of(params["as_of"], self.state)
+        return None if day == self.state.highest_day else day
 
     def _exposures(self, ctx: "Context") -> tuple[int, Any]:
         params: dict[str, str] = {}
@@ -240,15 +259,23 @@ class Service:
         eco = None
         if "ecosystem" in params:
             eco = v.ecosystem_name(params["ecosystem"])
+        past = self._as_of(ctx, params)
         only = params.get("deployment_id")
         state = self.state
         if only is not None:
             dep = state.deps.get(only)
             if dep is None or (ctx.kind == "team" and dep.team_id != ctx.team_id):
                 raise ApiError(404, "not_found", "unknown deployment")
-        keys = state.exposure_rows(ctx.team_id if ctx.kind == "team" else None, only, eco)
+        team = ctx.team_id if ctx.kind == "team" else None
+        if past is not None:
+            rows = history.rows_at(state, team, only, eco, past)
+            if after is not None:
+                rows = rows[bisect.bisect_right(rows, after, key=lambda r: (r[0], r[1])):]
+            view = history.PastView(state, past)
+            return 200, {"exposures": [view.row(*r) for r in rows[:limit]],
+                         "has_more": len(rows) > limit}
+        keys = state.exposure_rows(team, only, eco)
         if after is not None:
-            import bisect
             keys = keys[bisect.bisect_right(keys, after):]
         page = keys[:limit]
         return 200, {"exposures": [state.exposure_json(d, a) for d, a in page],
@@ -287,18 +314,24 @@ class Service:
             return None
         if parse:
             data = v.fields(v.parse_json(ctx.req.body), ("package", "version", "day"),
-                            ("ecosystem",))
+                            ("ecosystem", "requires"))
             eco = v.ecosystem(data)
             v.package(data["package"])
             v.version(data["version"], eco)
             v.day(data["day"])
+            if "requires" in data:
+                v.requires(data["requires"], eco, data["package"])
             return data
         pk = (run.get("ecosystem", "plain"), run["package"])
         if self.state.has_release(pk, run["version"]):
             raise ApiError(409, "already_released", "release exists")
+        wanted = [{"package": r["package"], "range": {"introduced": r["range"]["introduced"],
+                                                       "fixed": r["range"]["fixed"]}}
+                  for r in run.get("requires", [])]
         return Outcome(201, {"release": {"ecosystem": pk[0], "package": pk[1],
-                                         "version": run["version"], "day": run["day"]}},
-                       [["release", pk[0], pk[1], run["version"]]])
+                                         "version": run["version"], "day": run["day"],
+                                         "requires": wanted}},
+                       [["release", pk[0], pk[1], run["version"], wanted]])
 
     def _advisories(self, ctx: "Context", check=False, parse=False, run=None):
         if check:
@@ -394,7 +427,7 @@ class Service:
         shown["windows"] = list(run.get("windows", dep.windows))
         return Outcome(200, {"deployment": shown},
                        [["change", dep.deployment_id, run.get("criticality"),
-                         run.get("windows")]])
+                         run.get("windows"), run["day"]]])
 
     def _plans(self, ctx: "Context", check=False, parse=False, run=None):
         if check:

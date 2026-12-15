@@ -114,18 +114,38 @@ def criticality(value: Any) -> int:
     return integer(value, "criticality", 1, 5)
 
 
+def one_range(item: Any, eco: str = DEFAULT) -> dict:
+    """An object with exactly `introduced` and `fixed`, each null or a version of `eco`, the
+    first strictly older than the second when both are given."""
+    item = fields(item, ("introduced", "fixed"))
+    lo, hi = item["introduced"], item["fixed"]
+    if lo is not None:
+        version(lo, eco, "introduced")
+    if hi is not None:
+        version(hi, eco, "fixed")
+    if lo is not None and hi is not None and not sort_key(eco, lo) < sort_key(eco, hi):
+        raise Invalid("introduced must be older than fixed")
+    return {"introduced": lo, "fixed": hi}
+
+
 def ranges(value: Any, eco: str = DEFAULT) -> list[dict]:
     if not isinstance(value, list) or not 1 <= len(value) <= 10:
         raise Invalid("ranges must hold 1 to 10 entries")
-    out = []
+    return [one_range(item, eco) for item in value]
+
+
+def requires(value: Any, eco: str, own: str) -> list[dict]:
+    """The `requires` list of a release of package `own` in ecosystem `eco`."""
+    if not isinstance(value, list) or len(value) > 10:
+        raise Invalid("requires must be a list of at most 10 entries")
+    out, seen = [], set()
     for item in value:
-        item = fields(item, ("introduced", "fixed"))
-        lo, hi = item["introduced"], item["fixed"]
-        if lo is not None:
-            version(lo, eco, "introduced")
-        if hi is not None:
-            version(hi, eco, "fixed")
-        if lo is not None and hi is not None and not sort_key(eco, lo) < sort_key(eco, hi):
-            raise Invalid("introduced must be older than fixed")
-        out.append({"introduced": lo, "fixed": hi})
+        item = fields(item, ("package", "range"))
+        name = package(item["package"])
+        if name == own:
+            raise Invalid("a release cannot require its own package")
+        if name in seen:
+            raise Invalid("a package may be required once per release")
+        seen.add(name)
+        out.append({"package": name, "range": one_range(item["range"], eco)})
     return out
