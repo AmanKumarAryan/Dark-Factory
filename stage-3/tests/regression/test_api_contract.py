@@ -203,7 +203,8 @@ def test_release_twice_is_409(fleet, post):
 def test_release_response(fleet, post):
     r = expect(post(fleet.feed, "/releases", {"package": "libz", "version": "1.10.0", "day": 2}),
                201)
-    assert r.json() == {"release": {"package": "libz", "version": "1.10.0", "day": 2}}
+    assert r.json() == {"release": {"package": "libz", "version": "1.10.0", "day": 2,
+                                    "requires": []}}
 
 
 # ---------------------------------------------------------------- advisories
