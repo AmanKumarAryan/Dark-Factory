@@ -1,0 +1,9 @@
+{
+  "algorithm": "sha256",
+  "files": {
+    "test_edges.py": "0cb6a44dabaace044fc4fec46a52841ac06623c38201e724fec8dae3e116979d",
+    "test_oracle_model.py": "6981236d70dee95c99bf1da03490c1ac0170ca06804de841ddc7a88ca23b0010",
+    "test_quality_and_load.py": "c471e5fb9ad12f2713b4055d25d159d5bf99d3f39aa72304ca2e792c96457407"
+  },
+  "version": 1
+}
