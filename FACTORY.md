@@ -103,11 +103,15 @@ Key engineering evolutions discovered during pre-submission practice runs and ba
 
 ## 6. Runtime Spend, Timing & Clean Submission Record
 
-* **Harness & Runtime:** Kiro CLI (`model: auto`, empty initial agent sessions and memory, Band Desktop shared room with all active skills hosted under `mandates/skills/`).
-* **Telemetry Note:** Because Kiro CLI telemetry logs sit outside Claude/Codex `harness usage` logs when running `auto` routing, record the final clean run's elapsed room duration (first-to-last agent message in `room.json`), Kiro session credit/token usage summary, and per-stage failures caught below once Stage 4 reaches **FINAL COMPLETION**:
-  * *Clean Run Start / End (from `room.json`):* `<recorded post-completion>`
-  * *Per-Stage Failure & Recovery Summary:* `<recorded post-completion>`
-  * *Model / Credit Usage Summary:* `<recorded post-completion>`
+* **Harness & Runtime:** Kiro CLI (`model: auto`, empty initial agent sessions and memory, Band Desktop shared room `4890312a-a15a-46c2-a877-82ddd477deee` with all active skills hosted under `mandates/skills/`).
+* **Telemetry Note:** Because Kiro CLI telemetry sits outside Claude/Codex `harness usage` logs (`0 session(s)` recorded by `harness usage`), the clean run's observed timeline, repair events, and quality metrics are documented below:
+  * **Clean Run Window (`IST`, zero human follow-ups):** `2026-12-15 23:38:30 +0530` (single initial dispatch) -> `2026-12-16 04:57:31 +0530` (Stage 4 final harness PASS), **~5h 19m** total elapsed across all 4 stages (`HEAD` commit `1d74e72`).
+  * **Per-Stage Autonomous Progression & Self-Repairs:**
+    * **Stage 1 (`5b521d5` -> `8091fbc`, ~32m):** Verifier caught an AST stub violation (`log_message`), rejected cleanly to `@frontier-builder`, repaired and passed (`8/8`, `overshoot: null`; `-47.15%` to `-55.35%` loss vs baseline across sample worlds, `slowest <= 0.011s`).
+    * **Stage 2 (`bdbc5f5` -> `100dc38`, ~45m):** `@frontier-builder` optimized full-slot latency (`f2bc8e5`); `@frontier-architect` fixed two holdout test edge cases (`100dc38`), then passed (`12/12`, `overshoot: null`; `-55.23%` to `-55.99%` loss vs baseline, `slowest <= 0.014s`).
+    * **Stage 3 (`787b2d9` -> `6aa808d`, ~47m):** `@frontier-builder` flagged a regression-test contradiction without editing `tests/`; `@frontier-architect` aligned the suite (`3db5255`, `6aa808d`), then passed (`6/6`, `overshoot: null`; `-57.27%` to `-62.93%` loss vs baseline, `slowest <= 0.197s`).
+    * **Stage 4 (`f013be3` -> `1d74e72`, ~78m):** Built 13-module stdlib HTTP service (`3,084` lines) + Obsidian-Slate offline console UI, passed all local & official isolated gates (`6/6`, `overshoot: null`; `-49.35%` to `-58.79%` loss vs baseline, `slowest <= 0.356s`).
+  * **Model / Credit Summary:** Single `Kiro CLI` `model: auto` account (`amankumararyan.dev`) across 3 seats; zero manual retries or mid-run steering.
 
 ---
 
